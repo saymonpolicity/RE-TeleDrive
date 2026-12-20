@@ -12,13 +12,11 @@
 
 用文件夹、搜索和预览来找文件，不必翻查频道的消息记录。想先体验界面，可以打开本地文件库：无需 Telegram 账号，也不需要联网。
 
-## 如何选择版本？
+## 仅支持 Windows
 
-| 平台 | 可用版本 |
-| :--- | :--- |
-| **Windows x64** | [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。 |
-| **Android** | [通用调试版 APK 构建记录](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726)。此版本使用 Android 系统 WebView，并非 Google Play 发行版。 |
-| **其他平台** | 请查看[原版 TeleDrive 的发行页面](https://github.com/senapati484/teledrive/releases)和它支持的平台。那里的安装包并非本项目的 Rust 重写版。 |
+**Windows x64** · [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。
+
+如果使用其他平台，请查看[原版 TeleDrive 项目](https://github.com/senapati484/teledrive)。
 
 > [!IMPORTANT]
 > Rust 重写版仍处于预览阶段。Telegram 模式需单独启用，默认只读。旧版配置不会自动迁移，请为重要文件保留独立副本。CI 构建产物有保存期限，不是稳定发行版。

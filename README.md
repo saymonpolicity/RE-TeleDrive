@@ -12,13 +12,11 @@
 
 Use folders, search and previews to browse files without digging through a channel's message history. To try the interface, start with a local library: no Telegram account or network connection is required.
 
-## Which build do I need?
+## Windows only
 
-| Target | What’s available |
-| :--- | :--- |
-| **Windows x64** | [Portable native preview](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Built natively in Rust with Win32/GDI. Zero WebView2 code, no Chromium runtime. |
-| **Android** | [Universal debug APK build](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726). This separate preview uses Android’s system WebView; it is not a Play Store release. |
-| **Other platforms** | For the original client and its supported platforms, see [TeleDrive releases](https://github.com/senapati484/teledrive/releases). Those installers are not builds of this Rust rewrite. |
+**Windows x64** · [Portable native preview](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Built natively in Rust with Win32/GDI. Zero WebView2 code, no Chromium runtime.
+
+For other platforms, see the [original TeleDrive project](https://github.com/senapati484/teledrive).
 
 > [!IMPORTANT]
 > The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.

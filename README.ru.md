@@ -15,8 +15,6 @@
 | **Android** | [Сборка универсального отладочного APK](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726). Это отдельная версия на системном Android WebView, а не релиз из Google Play. |
 | **Другие платформы** | Оригинальный клиент и список его платформ есть в [релизах TeleDrive](https://github.com/senapati484/teledrive/releases). Это не сборки Rust-версии. |
 
-Для Windows войдите в GitHub и откройте успешную сборку из ветки `folio-native`. В **Artifacts** скачайте `RE-TeleDrive-Windows-x64-native-…`, распакуйте ZIP и запустите `re-teledrive-native.exe`.
-
 > [!IMPORTANT]
 > Версия на Rust ещё в разработке. Режим Telegram включается отдельно и по умолчанию работает только для чтения. Старые профили автоматически не переносятся. Храните отдельные копии важных файлов. У архивов из CI ограничен срок хранения; это не стабильные релизы.
 

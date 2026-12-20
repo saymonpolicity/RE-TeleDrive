@@ -15,8 +15,6 @@
 | **Android** | [通用调试版 APK 构建记录](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726)。此版本使用 Android 系统 WebView，并非 Google Play 发行版。 |
 | **其他平台** | 请查看[原版 TeleDrive 的发行页面](https://github.com/senapati484/teledrive/releases)和它支持的平台。那里的安装包并非本项目的 Rust 重写版。 |
 
-在 Windows 上，登录 GitHub 并打开 `folio-native` 分支中一次成功的构建。在 **Artifacts** 下下载 `RE-TeleDrive-Windows-x64-native-…`，解压 ZIP 后运行 `re-teledrive-native.exe`。
-
 > [!IMPORTANT]
 > Rust 重写版仍处于预览阶段。Telegram 模式需单独启用，默认只读。旧版配置不会自动迁移，请为重要文件保留独立副本。CI 构建产物有保存期限，不是稳定发行版。
 

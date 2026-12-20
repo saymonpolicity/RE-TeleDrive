@@ -3,7 +3,11 @@
 <p align="center">Файловый менеджер для вашего канала в Telegram. Новая версия на Rust.</p>
 <p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-[![Статус сборки Windows x64](https://github.com/saymonpolicity/RE-TeleDrive/workflows/RE-TeleDrive%20native%20Windows%20x64/badge.svg?branch=folio-native)](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native) · [Сборки](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native) · [Исходный код](https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs) · [GPL-3.0](LICENSE)
+<p align="center">
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native"><img src="https://github.com/saymonpolicity/RE-TeleDrive/workflows/RE-TeleDrive%20native%20Windows%20x64/badge.svg?branch=folio-native" height="20" alt="Статус сборки Windows x64"></a>
+  <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
+  · <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native">Сборки</a> · <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs">Исходный код</a> · <a href="LICENSE">GPL-3.0</a>
+</p>
 
 Папки, поиск и предпросмотр помогают находить файлы без прокрутки истории канала. Начать можно с локального хранилища: для него не нужны ни аккаунт Telegram, ни интернет.
 

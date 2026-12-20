@@ -7,22 +7,18 @@
 
 Use folders, search and previews to browse files without digging through a channel's message history. To try the interface, start with a local library: no Telegram account or network connection is required.
 
-## Try it on Windows
-
-1. Sign in to GitHub, open the [Windows x64 builds](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native) and choose a successful run on `folio-native`.
-2. Under **Artifacts**, download `RE-TeleDrive-Windows-x64-native-…`, **not** the visual-test screenshots. Extract the ZIP.
-3. Run **`re-teledrive-native.exe`**. In **My Drive**, use **New** to import a small test folder, then search for one of its files. Offline imports copy the files into the local profile; they don’t upload them to Telegram.
-
-> [!IMPORTANT]
-> The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.
-
 ## Which build do I need?
 
 | Target | What’s available |
 | :--- | :--- |
-| **Windows x64** | [Portable native preview](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). The interface uses Win32/GDI, not Chromium or WebView2. |
+| **Windows x64** | [Portable native preview](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Built natively in Rust with Win32/GDI. Zero WebView2 code, no Chromium runtime. |
 | **Android** | [Universal debug APK build](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726). This separate preview uses Android’s system WebView; it is not a Play Store release. |
 | **Other platforms** | For the original client and its supported platforms, see [TeleDrive releases](https://github.com/senapati484/teledrive/releases). Those installers are not builds of this Rust rewrite. |
+
+For Windows, sign in to GitHub and open a successful build on `folio-native`. Under **Artifacts**, download `RE-TeleDrive-Windows-x64-native-…`, extract the ZIP, and run `re-teledrive-native.exe`.
+
+> [!IMPORTANT]
+> The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.
 
 <details>
 <summary><strong>Source, architecture and feature coverage</strong></summary>

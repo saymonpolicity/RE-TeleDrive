@@ -15,8 +15,6 @@ Use folders, search and previews to browse files without digging through a chann
 | **Android** | [Universal debug APK build](https://github.com/saymonpolicity/RE-TeleDrive/actions/runs/50614275726). This separate preview uses Android’s system WebView; it is not a Play Store release. |
 | **Other platforms** | For the original client and its supported platforms, see [TeleDrive releases](https://github.com/senapati484/teledrive/releases). Those installers are not builds of this Rust rewrite. |
 
-For Windows, sign in to GitHub and open a successful build on `folio-native`. Under **Artifacts**, download `RE-TeleDrive-Windows-x64-native-…`, extract the ZIP, and run `re-teledrive-native.exe`.
-
 > [!IMPORTANT]
 > The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.
 

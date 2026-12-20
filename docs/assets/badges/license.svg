@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="74" height="20" viewBox="0 0 74 20" role="img" aria-labelledby="title">
+  <title id="title">GPL-3.0</title>
+  <defs>
+    <linearGradient id="face" x2="0" y2="100%">
+      <stop offset="0" stop-color="#fff" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".10"/>
+    </linearGradient>
+  </defs>
+  <rect width="74" height="20" rx="3" fill="#515763"/>
+  <rect width="74" height="20" rx="3" fill="url(#face)"/>
+  <g transform="translate(5 3)" fill="none" stroke="#fff" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2v10M3.3 12h7.4M2 4.1h10M3.4 4.1 1.5 8h3.8zm7.2 0L8.7 8h3.8z"/></g>
+  <text x="47" y="14" fill="#fff" text-anchor="middle" font-size="11" font-family="Verdana,DejaVu Sans,Noto Sans CJK SC,PingFang SC,Microsoft YaHei,sans-serif">GPL-3.0</text>
+</svg>

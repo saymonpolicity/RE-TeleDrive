@@ -21,15 +21,6 @@
 > [!IMPORTANT]
 > Версия на Rust ещё в разработке. Режим Telegram включается отдельно и по умолчанию работает только для чтения. Старые профили автоматически не переносятся. Храните отдельные копии важных файлов. У архивов из CI ограничен срок хранения; это не стабильные релизы.
 
-<details>
-<summary><strong>Исходный код, архитектура и готовность функций</strong></summary>
-
-- В `main` оставлен исходный клиент на React/Tauri для сравнения. Нативная версия для Windows и общие Rust-пакеты находятся в [`folio-native/native-rs`](https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs).
-- Перед переходом ознакомьтесь с [руководством для Windows](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/START-RU.md), [архитектурой Win32](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/ARCHITECTURE.md) и [списком перенесённых функций](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/NATIVE-PARITY.md). Блокировка приложения и автоматическое облачное резервное копирование в нативной версии пока недоступны.
-- В [описании проверок](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/VALIDATION.md) разделены офлайн-тесты и работа с Telegram. Если сообщаете об ошибке, укажите сборку, версию Windows и шаги для воспроизведения. Не прикладывайте данные аккаунта и имена личных файлов.
-
-</details>
-
 ## Авторы и лицензия
 
 В основе проекта — [TeleDrive](https://github.com/senapati484/teledrive) от [senapati484 и участников проекта](https://github.com/senapati484/teledrive/graphs/contributors). Иконку RE-TeleDrive я сделал сам. Лицензия — [GNU GPL v3](LICENSE); дополнительные уведомления входят в сборки. Проект не связан с Telegram.

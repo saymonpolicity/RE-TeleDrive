@@ -21,15 +21,6 @@ For other platforms, see the [original TeleDrive project](https://github.com/sen
 > [!IMPORTANT]
 > The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.
 
-<details>
-<summary><strong>Source, architecture and feature coverage</strong></summary>
-
-- `main` keeps the original React/Tauri client for reference. The active Windows rewrite and shared Rust crates are in [`folio-native/native-rs`](https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs).
-- See the [Win32 architecture](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/ARCHITECTURE.md) and [feature-by-feature coverage](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/NATIVE-PARITY.md) before switching clients. App Lock and remote automatic backup are not available in the native preview.
-- The [validation notes](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/VALIDATION.md) distinguish offline tests from live Telegram operation. Bug reports are most useful with the build, Windows version and steps to reproduce; omit account details and private filenames.
-
-</details>
-
 ## Credits & license
 
 Based on [TeleDrive](https://github.com/senapati484/teledrive) by [senapati484 and contributors](https://github.com/senapati484/teledrive/graphs/contributors). The RE-TeleDrive icon is by myself. Licensed under the [GNU GPL v3](LICENSE); see the notices bundled with each build. Not affiliated with Telegram.

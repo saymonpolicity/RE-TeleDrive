@@ -4,9 +4,10 @@
 <p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native"><img src="https://github.com/saymonpolicity/RE-TeleDrive/workflows/RE-TeleDrive%20native%20Windows%20x64/badge.svg?branch=folio-native" height="20" alt="Статус сборки Windows x64"></a>
   <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
-  · <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native">Сборки</a> · <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs">Исходный код</a> · <a href="LICENSE">GPL-3.0</a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="Сборки"><img src="docs/assets/badges/builds-ru.svg" width="73" height="20" alt="Сборки"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="Исходный код"><img src="docs/assets/badges/source-ru.svg" width="114" height="20" alt="Исходный код"></a>
+  <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
 </p>
 
 Папки, поиск и предпросмотр помогают находить файлы без прокрутки истории канала. Начать можно с локального хранилища: для него не нужны ни аккаунт Telegram, ни интернет.

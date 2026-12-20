@@ -35,4 +35,4 @@ Use folders, search and previews to browse files without digging through a chann
 
 ## Credits & license
 
-Based on [TeleDrive](https://github.com/senapati484/teledrive) by [senapati484 and contributors](https://github.com/senapati484/teledrive/graphs/contributors). The RE-TeleDrive icon is by Saymon. Licensed under the [GNU GPL v3](LICENSE); see the notices bundled with each build. Not affiliated with Telegram.
+Based on [TeleDrive](https://github.com/senapati484/teledrive) by [senapati484 and contributors](https://github.com/senapati484/teledrive/graphs/contributors). The RE-TeleDrive icon is by myself. Licensed under the [GNU GPL v3](LICENSE); see the notices bundled with each build. Not affiliated with Telegram.

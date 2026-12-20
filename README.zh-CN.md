@@ -21,15 +21,6 @@
 > [!IMPORTANT]
 > Rust 重写版仍处于预览阶段。Telegram 模式需单独启用，默认只读。旧版配置不会自动迁移，请为重要文件保留独立副本。CI 构建产物有保存期限，不是稳定发行版。
 
-<details>
-<summary><strong>源码、架构与功能进度</strong></summary>
-
-- `main` 分支保留了原版 React/Tauri 客户端以供对照。Windows 原生版和共用的 Rust 模块位于 [`folio-native/native-rs`](https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs)。
-- 切换客户端前，请参阅 [Win32 架构说明](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/ARCHITECTURE.md)和[功能对照表](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/NATIVE-PARITY.md)。原生预览版尚不支持应用锁或自动远程备份。
-- [验证记录](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/VALIDATION.md)区分了离线测试和实际连接 Telegram 的操作。反馈问题时，请注明构建版本、Windows 版本和复现步骤，不要附上账号信息或私人文件名。
-
-</details>
-
 ## 致谢与许可
 
 基于 [senapati484 及其贡献者](https://github.com/senapati484/teledrive/graphs/contributors)开发的 [TeleDrive](https://github.com/senapati484/teledrive)。RE-TeleDrive 的图标由我亲自设计。采用 [GNU GPL v3](LICENSE) 许可；其他声明随构建包提供。本项目与 Telegram 无隶属关系。

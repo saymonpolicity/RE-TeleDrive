@@ -12,7 +12,7 @@
 
 用文件夹、搜索和预览来找文件，不必翻查频道的消息记录。想先体验界面，可以打开本地文件库：无需 Telegram 账号，也不需要联网。
 
-## 仅支持 Windows
+## Windows
 
 **Windows x64** · [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。
 

@@ -902,6 +902,9 @@ impl State {
                         drive_scroll_damage(l.client, l.list, l.scrollbar().map(|bar| bar.track))
                     {
                         InvalidateRect(h, &r.win(), 0);
+                        if let Some(bar) = l.selection_scroll_damage(r, self.colors) {
+                            InvalidateRect(h, &bar.win(), 0);
+                        }
                     }
                 }
                 DriveDamage::ScrollOnly => self.invalidate(h),

@@ -696,6 +696,14 @@ impl Layout {
             selection,
         }
     }
+    /// Expand a scroll invalidation only when changed source pixels feed the
+    /// translucent selection bar and the old damage would miss some of it.
+    pub(crate) fn selection_scroll_damage(self, dirty: Rect, p: Palette) -> Option<Rect> {
+        let sample = self.selection?.backdrop_sample(dirty, p, true)?;
+        (dirty.overlap(sample) != Some(sample) && selection::transparency_enabled())
+            .then_some(sample)
+    }
+
     pub fn scrollbar(self) -> Option<Scrollbar> {
         if self.settings || self.max_scroll <= 0 || self.list.h <= self.p(24) {
             return None;
@@ -3687,6 +3695,12 @@ unsafe fn paint_drive_viewport(
     }
 }
 
+/// Paint a scene region before applying the floating selection bar.
+///
+/// # Safety
+/// `dc` is a live UI-thread DC in client coordinates. A supplied `source`
+/// is inside a new private bitmap covering all of `dirty`, without a clip
+/// narrower than the bitmap.
 unsafe fn paint_body(
     dc: HDC,
     l: Layout,
@@ -3697,7 +3711,10 @@ unsafe fn paint_body(
     detail: &str,
     auth: &str,
     qr: bool,
-) {
+    source: Option<Rect>,
+) -> bool {
+    // SAFETY: The DC is live. Backdrop sampling can only follow a successful
+    // fill of the entire private bitmap; painters restore selected objects.
     unsafe {
         let f = Fonts::cached(l.dpi, font_quality());
         let lang = s.language;
@@ -3716,7 +3733,9 @@ unsafe fn paint_body(
             // This region is inside the panel, away from its rounded
             // perimeter. Continue to paint the exact body/card border and
             // the scrollbar, not any background chrome or labels.
-            fill(dc, dirty, p.surface);
+            if !crate::motion_surface::fill(dc, dirty, p.surface) {
+                return false;
+            }
             paint_drive_viewport(
                 dc,
                 l,
@@ -3728,11 +3747,13 @@ unsafe fn paint_body(
                 TABLE_TILE_CACHE_ENABLED.with(Cell::get),
             );
             if let Some(bar) = l.selection {
-                bar.paint(dc, l, dirty, s, h, &f, p);
+                bar.paint(dc, l, dirty, s, h, &f, p, source);
             }
-            return;
+            return true;
         }
-        fill(dc, dirty, p.background);
+        if !crate::motion_surface::fill(dc, dirty, p.background) {
+            return false;
+        }
         if !s.ready {
             if s.can_open_login_network_settings() {
                 icon_button(
@@ -3848,7 +3869,7 @@ unsafe fn paint_body(
                 },
                 true,
             );
-            return;
+            return true;
         }
         draw_header_brand(dc, l, dirty, &f, p);
         search_bar(dc, l, p, h);
@@ -4263,9 +4284,35 @@ unsafe fn paint_body(
             false,
         );
         if let Some(bar) = l.selection {
-            bar.paint(dc, l, dirty, s, h, &f, p);
+            bar.paint(dc, l, dirty, s, h, &f, p, source);
         }
+        true
     }
+}
+
+// Bound the sample to the same initialized client scene as the damage,
+// including when the receiving DC uses translated coordinates.
+fn backdrop_scene(client: Rect, dirty: Rect, sample: Rect) -> Option<Rect> {
+    let edges = |r: Rect| -> Option<(i32, i32)> {
+        if r.w <= 0 || r.h <= 0 {
+            return None;
+        }
+        Some((r.x.checked_add(r.w)?, r.y.checked_add(r.h)?))
+    };
+    let (cr, cb) = edges(client)?;
+    let (dr, db) = edges(dirty)?;
+    let (sr, sb) = edges(sample)?;
+    let (x, y) = (dirty.x.min(sample.x), dirty.y.min(sample.y));
+    let (right, bottom) = (dr.max(sr), db.max(sb));
+    if x < client.x || y < client.y || right > cr || bottom > cb {
+        return None;
+    }
+    Some(Rect::new(
+        x,
+        y,
+        right.checked_sub(x)?,
+        bottom.checked_sub(y)?,
+    ))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -4274,9 +4321,12 @@ pub struct PaintResult {
     pub explicitly_cleared: bool,
 }
 
-/// Dirty-region back buffer. On a full smoke paint seed sample pixels before
-/// the actual drawing, then observe their final colors inside the same GDI
-/// bitmap that is blitted to the HWND. Screen visibility cannot skew the read.
+/// Paint the client's dirty region, optionally extending only the private
+/// source scene to cover the floating selection bar.
+///
+/// # Safety
+/// `dc` is a live display or compatible memory DC owned by the UI thread,
+/// with coordinates and clip matching this layout.
 pub unsafe fn render(
     dc: HDC,
     l: Layout,
@@ -4289,77 +4339,110 @@ pub unsafe fn render(
     qr: bool,
     probe: bool,
 ) -> PaintResult {
-    unsafe {
-        if dirty.w <= 0 || dirty.h <= 0 {
-            return PaintResult::default();
-        }
-        let memory = if i64::from(dirty.w) * i64::from(dirty.h) <= 16_777_216 {
-            CreateCompatibleDC(dc)
-        } else {
-            null_mut()
-        };
-        if !memory.is_null() {
-            let bitmap = CreateCompatibleBitmap(dc, dirty.w, dirty.h);
-            if !bitmap.is_null() {
-                let old = SelectObject(memory, bitmap);
-                if !old.is_null() && old as isize != -1 {
-                    let translated = SetViewportOrgEx(memory, -dirty.x, -dirty.y, null_mut()) != 0;
-                    if translated {
-                        let samples = (probe && dirty == l.client).then(|| l.smoke_probes(p));
-                        let seeded = samples.as_ref().is_some_and(|samples| {
-                            let marker = GetNearestColor(memory, color(0xff17ba));
-                            marker != u32::MAX
-                                && samples.iter().all(|&(x, y, expected)| {
-                                    dirty.contains(x, y)
-                                        && marker != GetNearestColor(memory, expected)
-                                        && SetPixelV(memory, x, y, marker) != 0
-                                        && GetPixel(memory, x, y) == marker
-                                })
-                        });
-                        paint_body(memory, l, dirty, s, h, p, detail, auth, qr);
-                        let explicitly_cleared = seeded
-                            && samples.as_ref().is_some_and(|samples| {
-                                samples.iter().all(|&(x, y, expected)| {
-                                    let near = GetNearestColor(memory, expected);
-                                    near != u32::MAX && GetPixel(memory, x, y) == near
-                                })
-                            });
-                        let drawn = BitBlt(
-                            dc, dirty.x, dirty.y, dirty.w, dirty.h, memory, dirty.x, dirty.y,
-                            SRCCOPY,
-                        ) != 0;
-                        SelectObject(memory, old);
-                        DeleteObject(bitmap);
-                        DeleteDC(memory);
-                        if drawn {
-                            return PaintResult {
-                                drawn,
-                                explicitly_cleared,
-                            };
-                        }
-                        paint_body(dc, l, dirty, s, h, p, detail, auth, qr);
-                        return PaintResult {
-                            drawn: true,
-                            explicitly_cleared: false,
-                        };
-                    }
-                    SelectObject(memory, old);
-                }
-                DeleteObject(bitmap);
+    if dc.is_null() || dirty.w <= 0 || dirty.h <= 0 {
+        return PaintResult::default();
+    }
+    let backdrop = l
+        .selection
+        .and_then(|bar| bar.backdrop_sample(dirty, p, true))
+        .and_then(|sample| backdrop_scene(l.client, dirty, sample).map(|scene| (scene, sample)))
+        .filter(|_| selection::transparency_enabled());
+    // SAFETY: The destination DC is live. Surface::new creates a separate,
+    // bounded client-coordinate bitmap without inheriting the paint clip.
+    let buffer = unsafe {
+        backdrop
+            .and_then(|(scene, sample)| {
+                crate::motion_surface::Surface::new(dc, scene)
+                    .map(|buffer| (buffer, scene, Some(sample)))
+            })
+            .or_else(|| {
+                crate::motion_surface::Surface::new(dc, dirty).map(|buffer| (buffer, dirty, None))
+            })
+    };
+    if let Some((buffer, scene, source)) = buffer {
+        let samples = (probe && dirty == l.client).then(|| l.smoke_probes(p));
+        // SAFETY: The bitmap covers scene, including dirty and valid probes.
+        // paint_body initializes it before any backdrop read.
+        let result = unsafe {
+            let memory = buffer.dc;
+            let seeded = samples.as_ref().is_some_and(|samples| {
+                let marker = GetNearestColor(memory, color(0xff17ba));
+                marker != u32::MAX
+                    && samples.iter().all(|&(x, y, expected)| {
+                        dirty.contains(x, y)
+                            && marker != GetNearestColor(memory, expected)
+                            && SetPixelV(memory, x, y, marker) != 0
+                            && GetPixel(memory, x, y) == marker
+                    })
+            });
+            let painted = paint_body(memory, l, scene, s, h, p, detail, auth, qr, source);
+            let explicitly_cleared = painted
+                && seeded
+                && samples.as_ref().is_some_and(|samples| {
+                    samples.iter().all(|&(x, y, expected)| {
+                        let near = GetNearestColor(memory, expected);
+                        near != u32::MAX && GetPixel(memory, x, y) == near
+                    })
+                });
+            PaintResult {
+                drawn: painted && buffer.copy_to(dc, dirty),
+                explicitly_cleared,
             }
-            DeleteDC(memory);
+        };
+        if result.drawn {
+            return result;
         }
-        paint_body(dc, l, dirty, s, h, p, detail, auth, qr);
-        PaintResult {
-            drawn: true,
-            explicitly_cleared: false,
-        }
+    }
+    // SAFETY: The original destination is live. The direct fallback does
+    // not read destination pixels for the backdrop.
+    let drawn = unsafe { paint_body(dc, l, dirty, s, h, p, detail, auth, qr, None) };
+    PaintResult {
+        drawn,
+        explicitly_cleared: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_backdrop_scene_preserves_translated_damage_and_complete_bar() {
+        let client = Rect::new(40, 90, 960, 660);
+        let scroll_damage = Rect::new(264, 236, 683, 476);
+        let bar = Rect::new(386, 670, 268, 56);
+        assert_eq!(
+            backdrop_scene(client, scroll_damage, bar),
+            Some(Rect::new(264, 236, 683, 490))
+        );
+        assert_eq!(backdrop_scene(client, client, bar), Some(client));
+        assert_eq!(
+            backdrop_scene(client, scroll_damage, scroll_damage),
+            Some(scroll_damage)
+        );
+    }
+
+    #[test]
+    fn selection_backdrop_scene_refuses_uninitialized_or_overflowing_source() {
+        let client = Rect::new(25, 70, 900, 580);
+        let damage = Rect::new(200, 545, 700, 100);
+        assert_eq!(
+            backdrop_scene(client, damage, Rect::new(400, 600, 200, 56)),
+            None
+        );
+        assert_eq!(
+            backdrop_scene(client, damage, Rect::new(400, 600, 0, 30)),
+            None
+        );
+        assert_eq!(
+            backdrop_scene(client, damage, Rect::new(i32::MAX, 600, 200, 30)),
+            None
+        );
+        assert_eq!(
+            backdrop_scene(client, Rect::new(0, 0, 900, 620), damage),
+            None
+        );
+    }
+
     #[test]
     fn drive_font_cache_retains_only_a_matching_dpi_and_smoothing_bank() {
         let gray = ANTIALIASED_QUALITY as u32;

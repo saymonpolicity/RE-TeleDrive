@@ -74,7 +74,6 @@ enum Choice {
 struct Row {
     choice: Choice,
     label: String,
-    icon: Icon,
     rule: bool,
 }
 
@@ -100,7 +99,7 @@ fn choices(
             || format!("{base} {}", slot.0),
             |name| format!("{base} {} · {name}", slot.0),
         );
-        rows.push(Row { choice: Choice::Current, label: text, icon: Icon::Users, rule: false });
+        rows.push(Row { choice: Choice::Current, label: text, rule: false });
     }
     let mut free = None;
     for n in 1..=MAX_SLOTS {
@@ -115,7 +114,7 @@ fn choices(
                     || format!("{title} {n}"),
                     |name| format!("{title} {n} · {name}"),
                 );
-                rows.push(Row { choice: Choice::Open(slot), label: text, icon: Icon::Users, rule: false });
+                rows.push(Row { choice: Choice::Open(slot), label: text, rule: false });
             }
             Occupancy::Missing if free.is_none() => free = Some(slot),
             Occupancy::Missing | Occupancy::Unavailable => {}
@@ -125,7 +124,6 @@ fn choices(
         rows.push(Row {
             choice: Choice::Add(slot),
             label: lang.text("Add account", "Добавить аккаунт").into(),
-            icon: Icon::Plus,
             rule: !rows.is_empty(),
         });
     }
@@ -133,14 +131,12 @@ fn choices(
         rows.push(Row {
             choice: Choice::Rename,
             label: lang.text("Rename this local profile…", "Переименовать текущий профиль…").into(),
-            icon: Icon::Pencil,
             rule: !rows.is_empty(),
         });
         if current_label.is_some() {
             rows.push(Row {
                 choice: Choice::Clear,
                 label: lang.text("Clear this profile label", "Убрать подпись текущего профиля").into(),
-                icon: Icon::X,
                 rule: false,
             });
         }
@@ -222,8 +218,10 @@ fn themed_rows(rows: &[Row]) -> Vec<drive_popup::PopupRow<'_>> {
     rows.iter().enumerate().map(|(i, row)| drive_popup::PopupRow {
         id: i + 1,
         label: &row.label,
-        icon: Some(row.icon),
-        divider_before: row.rule,
+        // Adopt the same text-only rows as Sort; the accessibility menu
+        // retains its native separators and current-profile state.
+        icon: None,
+        divider_before: false,
         danger: false,
         selected: row.choice == Choice::Current,
         enabled: row.enabled(),
@@ -358,7 +356,6 @@ unsafe extern "system" fn on_timer(h: HWND, _: u32, id: usize, _: u32) {
         rows.insert(0, Row {
             choice: Choice::Current,
             label: name.as_deref().map_or_else(|| current.into(), |name| format!("{current} · {name}")),
-            icon: Icon::Users,
             rule: false,
         });
     }
@@ -377,7 +374,7 @@ unsafe extern "system" fn on_timer(h: HWND, _: u32, id: usize, _: u32) {
         // SAFETY: no WindowData borrow is held during USER32's nested pump.
         // A None return is final (cancel or unavailable), never open a second menu.
         let popup = themed_rows(&rows);
-        unsafe { drive_popup::pick_with_policy(h, plan.anchor, plan.dpi, plan.palette, drive_popup::PopupKind::New, &popup, plan.policy, None) }
+        unsafe { drive_popup::pick_with_policy(h, plan.anchor, plan.dpi, plan.palette, drive_popup::PopupKind::Accounts, &popup, plan.policy, None) }
             .and_then(|id| picked(&rows, id))
     };
     let Some(choice) = chosen else { return };

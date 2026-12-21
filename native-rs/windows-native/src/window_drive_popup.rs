@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Owned Win32/GDI menu used by Drive and the welcome-language picker. It
-//! returns a command ID, never dispatches
-//! a command itself, and does not modify an owner's enabled state or focus.
+//! Shared Win32/GDI dropdown for Drive, language, and account selection.
+//! Returns a command ID without dispatching it or changing the owner's focus.
 use crate::{
     icons::{self, Icon},
     motion::{Effect, Policy, Side, Transition},
@@ -35,6 +34,7 @@ pub(super) enum PopupKind {
     Filter,
     Sort,
     Language,
+    Accounts,
 }
 
 pub(super) struct PopupRow<'a> {
@@ -97,13 +97,23 @@ struct Metrics {
 }
 impl PopupKind {
     fn sort_chrome(self) -> bool {
-        matches!(self, Self::Sort | Self::Language)
+        matches!(self, Self::Sort | Self::Language | Self::Accounts)
     }
     fn align_end(self) -> bool {
         self == Self::File || self.sort_chrome()
     }
     fn fixed_width(self) -> bool {
-        self == Self::File || self.sort_chrome()
+        matches!(self, Self::File | Self::Sort | Self::Language)
+    }
+    fn font_pt(self) -> i32 {
+        if self.fixed_width() || self.sort_chrome() { 12 } else { 13 }
+    }
+    fn font_weight(self) -> i32 {
+        match self {
+            Self::New => 600,
+            kind if kind.sort_chrome() => 400,
+            _ => 500,
+        }
     }
     fn checkmark(self, selected: bool) -> bool {
         selected && !matches!(self, Self::Sort | Self::File)
@@ -137,7 +147,7 @@ impl PopupKind {
                 item_radius: 12,
                 gap: 4,
             },
-            Self::Sort | Self::Language => Metrics {
+            Self::Sort | Self::Language | Self::Accounts => Metrics {
                 width: 192,
                 row: 32,
                 pad: 4,
@@ -892,7 +902,7 @@ fn draw(
             let leading = item.icon.is_some() || matches!(kind, PopupKind::New | PopupKind::File);
             let inset = px(match kind {
                 PopupKind::New => 14,
-                PopupKind::File | PopupKind::Sort | PopupKind::Language => 12,
+                PopupKind::File | PopupKind::Sort | PopupKind::Language | PopupKind::Accounts => 12,
                 PopupKind::Filter => 7,
             });
             let icon_size = if kind == PopupKind::New { 18 } else { 16 };
@@ -987,8 +997,13 @@ fn width_for_rows(rows: &[PopupRow<'_>], font: &Font, dpi: u32, kind: PopupKind)
             let text = theme::wide(row.label);
             let mut size = SIZE::default();
             if GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size) != 0 {
-                let overhead = if kind == PopupKind::Filter { 49 } else { 63 }
-                    + if row.selected { 19 } else { 0 };
+                let overhead = match kind {
+                    // Sort's two 4 px pads and 12 px text insets, plus
+                    // room for the account's current-profile check and bold text.
+                    PopupKind::Accounts => 32 + if row.selected { 36 } else { 0 },
+                    PopupKind::Filter => 49 + if row.selected { 19 } else { 0 },
+                    _ => 63 + if row.selected { 19 } else { 0 },
+                };
                 width = width.max(size.cx.saturating_add(paint::px(dpi, overhead)));
             }
         }
@@ -1364,15 +1379,7 @@ pub(super) unsafe fn pick_with_policy(
         return None;
     }
     let dpi = dpi.clamp(72, 768);
-    let font = Font(paint::font(
-        dpi,
-        if kind.fixed_width() { 12 } else { 13 },
-        match kind {
-            PopupKind::New => 600,
-            PopupKind::Sort | PopupKind::Language => 400,
-            _ => 500,
-        },
-    ));
+    let font = Font(paint::font(dpi, kind.font_pt(), kind.font_weight()));
     let geometry = Geometry::make(
         kind,
         rows,
@@ -1850,6 +1857,58 @@ mod tests {
             input.keyboard(&rows, &geom, VK_ESCAPE, false, false, false),
             (Outcome::Cancel, false)
         );
+    }
+
+    #[test]
+    fn account_dropdown_matches_sort_pixels_and_motion_at_common_dpis() {
+        let rows = [row(0, true, false), row(1, true, false), row(2, true, false)];
+        let anchor = RECT { left: 312, right: 463, top: 40, bottom: 72 };
+        let account = PopupKind::Accounts;
+        let sort = PopupKind::Sort;
+        assert_eq!(account.font_pt(), sort.font_pt());
+        assert_eq!(account.font_weight(), sort.font_weight());
+        for dpi in [96, 120, 144] {
+            for area in [work(), RECT { bottom: 125, ..work() }] {
+                let a = Geometry::make(account, &rows, anchor, area, dpi, 0).unwrap();
+                let b = Geometry::make(sort, &rows, anchor, area, dpi, 0).unwrap();
+                assert_eq!(a.placed, b.placed);
+                assert_eq!(a.panel, b.panel);
+                assert_eq!(a.body, b.body);
+                assert_eq!(a.origin, b.origin);
+                assert_eq!(a.side, b.side);
+                assert_eq!(a.offset_max, b.offset_max);
+                let start = Instant::now();
+                for ms in [0, 16, 45, 100, 150] {
+                    let now = start + Duration::from_millis(ms);
+                    let pa = Pose::entering(&a, Some(start), now);
+                    let pb = Pose::entering(&b, Some(start), now);
+                    assert_eq!(pa, pb);
+                    assert_eq!(
+                        pa.exiting(&a, start, now),
+                        pb.exiting(&b, start, now)
+                    );
+                }
+                for dark in [false, true] {
+                    let p = Palette::standard(dark);
+                    let font = Font(paint::font(dpi, account.font_pt(), account.font_weight()));
+                    let input = Input { hot: Some(1), ..Input::default() };
+                    let layer = || Layer::new(a.panel.w + a.shadow * 2, a.panel.h + a.shadow * 2)
+                        .expect("bounded native menu test surface");
+                    let (mut actual, mut expected) = (layer(), layer());
+                    draw(&mut actual, &a, &rows, &input, account, dpi, p, &font);
+                    draw(&mut expected, &b, &rows, &input, sort, dpi, p, &font);
+                    for y in 0..actual.h {
+                        for x in 0..actual.w {
+                            assert_eq!(actual.bgra_at(x, y), expected.bgra_at(x, y), "{dpi}, dark={dark}, {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+        let fit = Geometry::make(account, &rows, anchor, work(), 96, 360).unwrap();
+        assert_eq!(fit.placed.w, 360);
+        assert_eq!(fit.placed.right(), anchor.right);
+        assert!(account.checkmark(true));
     }
 
     #[test]

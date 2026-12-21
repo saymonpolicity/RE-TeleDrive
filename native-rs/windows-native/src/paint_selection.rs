@@ -1,5 +1,6 @@
 //! Floating FileBrowser actions. Geometry is shared by paint, hover and clicks.
 use super::*;
+use windows_sys::Win32::Foundation::COLORREF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bulk {

@@ -12,7 +12,7 @@
 
 Папки, поиск и предпросмотр помогают находить файлы без прокрутки истории канала. Начать можно с локального хранилища: для него не нужны ни аккаунт Telegram, ни интернет.
 
-## Только Windows
+## Windows
 
 **Windows x64** · [Портативная нативная версия](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Нативный интерфейс на Rust и Win32/GDI: ни строчки кода WebView2, никакого Chromium.
 

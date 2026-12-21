@@ -1,0 +1,940 @@
+name: RE-TeleDrive native Windows x64
+
+on:
+  push:
+    branches: [folio-native]
+    paths:
+      - '.github/workflows/re-teledrive-windows-native.yml'
+      - 'LICENSE'
+      - 'native-rs/Cargo.toml'
+      - 'native-rs/Cargo.lock'
+      - 'native-rs/windows-native/**'
+      - 'native-rs/app/**'
+      - 'native-rs/catalog/**'
+      - 'native-rs/content/**'
+      - 'native-rs/telegram/**'
+      - 'native-rs/transfer/**'
+      - 'native-rs/core/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+  TARGET: x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  portable:
+    if: github.ref == 'refs/heads/folio-native'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify toolchain and audit the native dependency graph
+        shell: pwsh
+        run: |
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned MSVC Rust tooling.' }
+          $compiler = rustc -vV
+          if ($LASTEXITCODE -ne 0 -or -not ($compiler -match '^host: x86_64-pc-windows-msvc$')) { throw 'Unexpected Rust host.' }
+          $compiler | Write-Host
+
+          python native-rs/windows-native/ci/audit.py selftest
+          if ($LASTEXITCODE -ne 0) { throw 'Native audit self-tests failed.' }
+
+          $manifest = 'native-rs/windows-native/Cargo.toml'
+          $meta = Join-Path $env:RUNNER_TEMP 're-teledrive-cargo-metadata.json'
+          $resolved = cargo metadata --manifest-path "$manifest" --format-version 1 --locked --filter-platform "$env:TARGET"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve locked native Windows dependencies.' }
+          $resolved | Set-Content -LiteralPath $meta -Encoding utf8NoBOM
+          python native-rs/windows-native/ci/audit.py cargo "$meta" "$manifest"
+          if ($LASTEXITCODE -ne 0) { throw 'Native dependency audit failed.' }
+
+      - name: Test and build only the Windows Rust target
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/re-teledrive-native-target
+        run: |
+          $env:RE_TELEDRIVE_CI_CREDENTIAL_BOUNDARY = '1'
+          $env:RE_TELEDRIVE_FOLDER_MODAL_EVIDENCE_DIR = Join-Path $env:RUNNER_TEMP 're-teledrive-modal-evidence'
+          New-Item -ItemType Directory -Path $env:RE_TELEDRIVE_FOLDER_MODAL_EVIDENCE_DIR -ErrorAction Stop | Out-Null
+          cargo test --locked --manifest-path native-rs/Cargo.toml -p re-teledrive --target "$env:TARGET" --lib native_download::tests
+          if ($LASTEXITCODE -ne 0) { throw 'Native selection ZIP tests failed on Windows.' }
+          cargo test --locked --manifest-path native-rs/Cargo.toml -p re-teledrive --target "$env:TARGET" --lib native_folder::tests
+          if ($LASTEXITCODE -ne 0) { throw 'Native folder storage transaction tests failed on Windows.' }
+          cargo test --locked --manifest-path native-rs/Cargo.toml -p re-teledrive --target "$env:TARGET" --lib native_session::route_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Native Telegram state, configuration and profile-lock tests failed on Windows.' }
+          cargo test --locked --manifest-path native-rs/Cargo.toml -p re-teledrive --target "$env:TARGET" --lib commit::tests
+          if ($LASTEXITCODE -ne 0) { throw 'The strict existing-catalog and folder-only transaction tests failed on Windows.' }
+          # These tests exercise real native EDIT/default-dialog focus and
+          # menus on one Windows desktop. Do not steal focus between fixtures.
+          cargo test --locked --manifest-path native-rs/windows-native/Cargo.toml -p re-teledrive-native --target "$env:TARGET" -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows tests failed.' }
+          cargo build --locked --release --manifest-path native-rs/windows-native/Cargo.toml -p re-teledrive-native --bin re-teledrive-native --target "$env:TARGET"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows build failed.' }
+          $exe = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/re-teledrive-native.exe"
+          python native-rs/windows-native/ci/audit.py pe "$exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows PE audit failed.' }
+          $nativeVersion = (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo
+          if ($nativeVersion.ProductName -ne 'RE-TeleDrive' -or
+              $nativeVersion.FileDescription -ne 'RE-TeleDrive' -or
+              $nativeVersion.OriginalFilename -ne 're-teledrive-native.exe') {
+            throw 'Windows file details do not carry the authored application name.'
+          }
+          $package = Join-Path $env:RUNNER_TEMP 're-teledrive-native-package'
+          python native-rs/windows-native/ci/package.py --exe "$exe" --license LICENSE --notices native-rs/windows-native/ICON-SOURCES.md --font-notices native-rs/windows-native/assets/fonts/FONT-NOTICES.txt --quickstart native-rs/windows-native/START-RU.md --out "$package" --repository "$env:GITHUB_REPOSITORY" --commit "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Portable native package failed.' }
+
+      - name: Verify packaged Win32 resize, reopen and Telegram with isolated fixtures
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $profileDir = Join-Path $env:RUNNER_TEMP 're-teledrive-native-smoke-profile'
+          New-Item -ItemType Directory -Path $profileDir -ErrorAction Stop | Out-Null
+          $profile = Join-Path $profileDir 'profile'
+          $visualFrames = Join-Path $profileDir 'drawn-frames'
+          New-Item -ItemType Directory -Path $visualFrames -ErrorAction Stop | Out-Null
+          $package = Join-Path $env:RUNNER_TEMP 're-teledrive-native-package'
+          $exe = Join-Path $package 're-teledrive-native.exe'
+          $blocked = [regex]'(?i)webview|electron|chromium|webkit|libcef|mshtml|ieframe|chrome_elf|^(msedge|chrome|firefox|brave|opera|cefclient)\.exe$'
+          # Warm the WMI provider before launching. During smoke, query only the
+          # app's own descendant chain, never unrelated browser processes.
+          Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID" -Property ProcessId -OperationTimeoutSec 3 | Out-Null
+          function Assert-NoBrowserChild([int]$owner, [regex]$deny) {
+            $parents = [System.Collections.Generic.Queue[int]]::new()
+            $seen = [System.Collections.Generic.HashSet[int]]::new()
+            $parents.Enqueue($owner)
+            while ($parents.Count -gt 0) {
+              $parentId = $parents.Dequeue()
+              if (-not $seen.Add($parentId)) { continue }
+              if ($seen.Count -gt 128) { throw 'Unexpectedly large smoke-test process tree.' }
+              $children = Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $parentId" -Property ProcessId, Name -OperationTimeoutSec 3
+              foreach ($child in $children) {
+                if ($deny.IsMatch($child.Name)) { throw "Browser process launched by Windows smoke test: $($child.Name)." }
+                $parents.Enqueue([int]$child.ProcessId)
+              }
+            }
+          }
+          $resizeEvidenceVerifier = @'
+          import json
+          import math
+          from pathlib import Path
+          import stat
+          import sys
+
+          stages = ["grow", "shrink", "maximize", "restore"]
+          checks = ["paint_checks", "edit_checks", "hit_checks", "pixel_checks"]
+          launch = sys.argv[2]
+          settings_scenario = {"settings-scroll": "warm", "settings-scroll-reference": "reference",
+                               "settings-scroll-cold": "cold"}.get(launch)
+          settings_scroll_run = settings_scenario is not None
+          uncached_scroll = launch in {"long-drive-scroll-reference", "settings-scroll-reference"}
+          tabs_mode = {"tabs-polling": "polling", "tabs-event": "event"}.get(launch)
+          report_limit = (24 if tabs_mode else 16) * 1024  # independently bounded synthetic evidence
+          try:
+              path = Path(sys.argv[1])
+              info = path.lstat()
+              reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+              if not stat.S_ISREG(info.st_mode) or reparse:
+                  raise ValueError("expected a fresh, regular non-reparse report")
+              if not 0 < info.st_size <= report_limit:
+                  raise ValueError(f"resize smoke report is {info.st_size} bytes; expected 1–{report_limit}")
+              with path.open("rb") as file:
+                  raw = file.read(report_limit + 1)
+              if len(raw) != info.st_size or len(raw) > report_limit:
+                  raise ValueError("resize smoke report changed size while reading")
+              report = json.loads(raw.decode("utf-8"))
+              if not isinstance(report, dict) or type(report.get("schema")) is not int or report["schema"] != 1:
+                  raise ValueError("expected resize smoke report schema 1")
+              def check_compositor():
+                  mode = report.get("motion_clock")
+                  wakes = report.get("compositor_clock_wakes")
+                  if type(wakes) is not int or wakes < 0 or (mode == "compositor_clock" and not wakes):
+                      raise ValueError("clock evidence did not independently count actual compositor wakes")
+                  if mode == "compositor_clock" and report.get("output_clock_diagnostic") is None:
+                      raise ValueError("compositor fallback did not retain the output-clock diagnostic")
+
+              check_compositor()
+              if launch == "synthetic-multiselect":
+                  if any(report.get(k) is not True for k in ("multiselect_only", "offline_ready", "per_monitor_v2")) or report.get("status") != "passed":
+                      raise ValueError("wrong disposable offline multi-selection fixture")
+                  proof = report.get("multiselect", {})
+                  expected = ("plain_clicks_accumulate", "repeat_removes_only_target", "shift_exact_range",
+                              "ctrl_shift_additive", "checkbox_toggle", "stable_row_layout", "context_popup_opened",
+                              "context_escape_preserved_selection", "hidden_item_unchanged")
+                  if (proof.get("status") != "passed" or any(proof.get(k) is not True for k in expected)
+                      or proof.get("queued_button_pairs") != 11 or proof.get("row_pixel_checks", 0) < 30):
+                      raise ValueError("missing exact native click, selected pixels, or context evidence")
+                  print("Native multiselect evidence: " + json.dumps(proof, sort_keys=True))
+                  raise SystemExit(0)
+              if settings_scroll_run:
+                  if (report.get("settings_scroll_only") is not True or report.get("status") != "passed"
+                      or report.get("offline_ready") is not True or report.get("per_monitor_v2") is not True
+                      or report.get("scroll_caches_enabled") is not (not uncached_scroll)):
+                      raise ValueError("wrong maximized Settings scroll fixture or cache mode")
+                  motion = report.get("settings_scroll", {})
+                  if (motion.get("verified") is not True or motion.get("maximized") is not True
+                      or motion.get("fixture_display_rows") != 5 or motion.get("max_scroll_px", 0) <= 0):
+                      raise ValueError("the genuine long Backup settings panel did not scroll in a maximized HWND")
+                  if motion.get("cache_scenario") != settings_scenario:
+                      raise ValueError("Settings smoke did not run the requested reference, cold or warm scenario")
+                  warm = settings_scenario == "warm"
+                  counters = [motion.get(k) for k in ("idle_warm_steps", "idle_max_step_us", "cached_motion_paints")]
+                  if any(type(v) is not int or (v <= 0 if warm else v != 0) for v in counters):
+                      raise ValueError("Settings cold/reference did unexpected idle/cache work or warm path was not used")
+                  trials = motion.get("directions", [])
+                  expected = [("paced_down", -120), ("paced_up", 120), ("dense_partial_down", -30)]
+                  if [(x.get("input_pattern"), x.get("signed_wheel_delta")) for x in trials] != expected:
+                      raise ValueError("Settings missing exact paced/dense partial wheel patterns")
+                  for x in trials:
+                      series = x.get("end_paint_intervals", {})
+                      during = x.get("cached_motion_paints_during_burst")
+                      if (x.get("cache_ready_before_first_post") is not warm
+                          or x.get("idle_warm_steps_during_motion") != 0
+                          or type(during) is not int or (during <= 0 if warm else during != 0)
+                          or x.get("post_to_dispatch", {}).get("count") != x.get("posted_messages")):
+                          raise ValueError("Settings warmed during a timed burst or lost input/cache evidence: " + x["input_pattern"])
+                      if (x.get("native_clock_stopped") is not True or x.get("untimed_endpoint_pixels_verified") is not True
+                          or x.get("received_messages") != x.get("posted_messages")
+                          or x.get("posted_messages", 0) < 2 or x.get("changed_paints", 0) < 3
+                          or x.get("end_offset_px") != x.get("expected_end_offset_px")
+                          or series.get("count", 0) < 2
+                          or any(type(series.get(k)) not in (float, int) or not math.isfinite(series[k])
+                                 for k in ("median_ms", "p95_ms", "max_ms"))):
+                          raise ValueError("Settings scrolling lacked actual pixel/settle/timing proof: " + x["input_pattern"])
+                  print("Native maximized Settings scrolling (" + settings_scenario + "): "
+                        + json.dumps(motion, sort_keys=True))
+                  print("Native Settings scroll frame source (" + settings_scenario + "): " + json.dumps({
+                        k: report[k] for k in ("motion_clock", "nominal_monitor_hz", "output_vblank_wakes",
+                            "compositor_clock_wakes", "native_clock_diagnostic", "output_clock_diagnostic")
+                  }, sort_keys=True))
+                  raise SystemExit(0)
+
+              if tabs_mode:
+                  if (report.get("tab_latency_only") is not True or report.get("status") != "passed"
+                      or report.get("offline_ready") is not True or report.get("per_monitor_v2") is not True
+                      or report.get("mailbox_event_active") is not (tabs_mode == "event")):
+                      raise ValueError("wrong packaged tab-latency fixture or actor notification mode")
+                  tabs = report.get("tab_latency", {})
+                  sizes = tabs.get("window_sizes", [])
+                  trials = tabs.get("trials", [])
+                  if tabs.get("verified") is not True or [x.get("window") for x in sizes] != ["normal", "maximized"] or len(trials) != 18:
+                      raise ValueError("the tab fixture did not measure the same nine clicks at both true HWND sizes")
+                  groups = ("normal_drive", "normal_settings", "maximized_drive", "maximized_settings")
+                  def duration(value):
+                      return type(value) in (float, int) and math.isfinite(value) and value >= 0
+                  for g in groups:
+                      stats = tabs.get(g, {})
+                      if stats.get("samples", 0) < 4 or any(not duration(stats.get(k)) for k in ("median_ms", "p95_ms", "max_ms")):
+                          raise ValueError("too few valid tab paints for " + g)
+                  boundaries = ("posted_down_to_message_ms", "posted_up_to_accepted_ms",
+                                "received_down_to_accepted_ms", "accepted_to_first_end_paint_ms",
+                                "accepted_to_first_paint_start_ms", "first_wm_paint_wall_ms")
+                  for window in ("normal", "maximized"):
+                      selected = [v for v in trials if v["window"] == window]
+                      expected = ["recent", "backups", "drive", "account", "appearance", "language", "security", "storage", "drive"]
+                      if [x.get("to") for x in selected] != expected:
+                          raise ValueError("tab destinations missing or out of order at " + window)
+                      if not selected[7].get("saw_visible_active_composite") or not selected[6].get("superseded_while_active"):
+                          raise ValueError("latest interrupted Settings transition not established at " + window)
+                      for t in selected:
+                          if t["outcome"] == "superseded_without_visible_paint":
+                              if t["to"] != "security" or t["accepted_to_first_end_paint_ms"] is not None:
+                                  raise ValueError("a missing visible frame was counted as tab latency")
+                          elif t["outcome"] not in {"painted", "painted_before_superseded"} or any(not duration(t.get(k)) for k in boundaries):
+                              raise ValueError("a required tab click or first target paint lacked timestamp evidence")
+                  print("Native accepted tab click to first destination frame (" + tabs_mode + "): " + json.dumps({
+                        "comparisons": {g: tabs[g] for g in groups},
+                        "window_sizes": sizes, "trials": trials,
+                        "monitor_reported_hz": report.get("monitor_reported_hz"),
+                        "motion_clock": report.get("motion_clock"),
+                  }, sort_keys=True))
+                  raise SystemExit(0)
+
+              initial = sys.argv[2] == "initial-launch"
+              drive_only = launch in {"long-drive-scroll", "long-drive-scroll-reference"}
+              if type(report.get("drive_only")) is not bool or report["drive_only"] != drive_only:
+                  raise ValueError("incorrect native smoke route")
+              if report.get("status") != "passed" or report.get("steps") != ([] if drive_only else stages):
+                  raise ValueError("grow, shrink, maximize and restore must all pass in order on the ordinary profile")
+              if report.get("offline_ready") is not True:
+                  raise ValueError("normal offline library readiness was not confirmed")
+              dpi = report.get("window_dpi")
+              if report.get("per_monitor_v2") is not True or type(dpi) is not int or not 48 <= dpi <= 768:
+                  raise ValueError("the actual HWND must report a Per-Monitor V2 DPI context")
+              panes = report.get("settings_panes", {})
+              expected_panes = {"account", "backup", "security", "general", "network", "appearance", "language", "storage", "about"}
+              if not drive_only and set(panes.get("stopped_sections", [])) != expected_panes:
+                  raise ValueError("the nine Settings sections did not each stop at a verified static repaint")
+              modes = {"output_vblank", "compositor_clock", "high_resolution_waitable", "window_timer_fallback"}
+              if not initial and not drive_only:
+                  modes.add("not_sampled")  # Reduced Motion may not wake an animation clock.
+              if report.get("motion_clock") not in modes:
+                  raise ValueError("the native frame scheduler was not identified")
+              refresh = report.get("motion_clock_reported_hz")
+              if refresh is not None and (type(refresh) is not int or not 2 <= refresh <= 1000):
+                  raise ValueError("invalid reported nominal monitor mode")
+              native = report.get("output_vblank_wakes")
+              if type(native) is not int or native < 0 or (report["motion_clock"] == "output_vblank" and native < 1):
+                  raise ValueError("clock evidence was inconsistent with actual output notices")
+              if initial:
+                  if set(panes.get("full_sections", [])) != expected_panes or panes.get("corner_checks", 0) < 36:
+                      raise ValueError("not all nine Settings sections painted differently through their native rounded transition")
+                  pace = panes.get("timing", {})
+                  if pace.get("interval_samples", 0) < 10 or any(pace.get(k) is None for k in ("median_ms", "p95_ms", "max_ms")):
+                      raise ValueError("not enough real within-transition EndPaint interval samples")
+                  unprobed = panes.get("unprobed_cadence", {})
+                  if set(unprobed.get("settled_sections", [])) != {"account", "backup", "appearance", "language"}:
+                      raise ValueError("the separate no-pixel-probe cadence pass did not settle all representative panes")
+                  for stats, count_key in ((unprobed.get("end_paint_intervals", {}), "interval_samples"),
+                                           (unprobed.get("active_wm_paint_to_end_paint", {}), "sample_count")):
+                      if stats.get(count_key, 0) < 12 or any(stats.get(k) is None for k in ("median_ms", "p95_ms", "max_ms")):
+                          raise ValueError("not enough independent no-probe frame duration samples")
+                  create = report.get("backups_create", {})
+                  if (create.get("status") != "passed"
+                      or any(create.get(k) is not True for k in ("stable_anchor", "backups_click_inert",
+                                                               "drive_catalog_unchanged", "drive_hit_restored",
+                                                               "local_folder_committed", "drive_folder_dialog_observed",
+                                                               "drive_folder_blank_disabled"))
+                      or create.get("pixel_checks", 0) < 6 or create.get("popup_observation_ticks", 0) < 2
+                      or create.get("queued_button_pairs") != 4):
+                      raise ValueError("native Backups Create or the actual Drive folder dialog/catalog transaction could not be verified")
+                  if report.get("search_hover_dark") is not True or report.get("search_hover_light") is not True or report.get("search_hover_outside_checks", 0) < 4:
+                      raise ValueError("physical Search hover did not preserve the outside pixels in both palettes")
+                  if report.get("settings_exercised") is not True:
+                      raise ValueError("native settings input and rendering were not confirmed")
+                  motion = report.get("motion_paints")
+                  if type(motion) is not int or motion < 2:
+                      raise ValueError("the returning native Drive did not animate")
+                  tab = report.get("settings_tab_paints")
+                  wheel = report.get("scroll_intermediates")
+                  if type(tab) is not int or tab < 2:
+                      raise ValueError("the Settings tab did not render distinct intermediate content")
+                  if type(wheel) is not int or wheel < 1:
+                      raise ValueError("native wheel movement did not render an intermediate offset")
+                  for check in ("rapid_settings_paints", "rapid_drive_paints"):
+                      count = report.get(check)
+                      if type(count) is not int or count < 4:
+                          raise ValueError(f"{check} did not verify all four rapid switches against the presented HWND")
+                  for route in ("settings", "drive"):
+                      interruptions = report.get(f"rapid_{route}_interruptions")
+                      if type(interruptions) is not int or interruptions < 3:
+                          raise ValueError(f"{route}: successive destinations did not interrupt active entrance frames")
+                      if report.get(f"rapid_{route}_destination_moved") is not True:
+                          raise ValueError(f"{route}: the final destination did not present two different moving body frames")
+                  for check in ("filter_press_paints", "filter_release_paints"):
+                      count = report.get(check)
+                      if type(count) is not int or count < 1:
+                          raise ValueError(f"{check} did not prove visible intermediate filter pixels")
+                  if report.get("filter_reflow_verified") is not True:
+                      raise ValueError("Moving and restoring the checkmark did not reflow the real filter buttons")
+                  if report.get("search_dark_verified") is not True or report.get("search_light_verified") is not True:
+                      raise ValueError("Native Search did not verify both theme backgrounds, typed input, non-selecting clicks and Tab")
+                  for check in ("search_suggestions_dark", "search_suggestions_light", "search_suggestions_open"):
+                      if report.get(check) is not True:
+                          raise ValueError(f"Native Search quick results did not verify {check}")
+                  suggest_frames = report.get("search_suggestions_motion_frames")
+                  if type(suggest_frames) is not int or suggest_frames < 2:
+                      raise ValueError("Live Search lacked a genuinely presented animated frame in each theme")
+              elif drive_only:
+                  if report.get("scroll_caches_enabled") is not (not uncached_scroll):
+                      raise ValueError("incorrect Drive reference/live cache mode")
+                  scroll = report.get("drive_scroll", {})
+                  if scroll.get("verified") is not True or scroll.get("fixture_rows") != 128:
+                      raise ValueError("normal native scrollbar motion on a 128-row Drive catalog was not verified")
+                  visible = scroll.get("viewport_px")
+                  row_height = scroll.get("row_height_px")
+                  if type(visible) is not int or type(row_height) is not int or row_height <= 0 or visible < 4 * row_height:
+                      raise ValueError(f"maximized scroll viewport must fit at least four full rows ({visible}px, row {row_height}px)")
+                  for stats, minimum in ((scroll.get("end_paint_intervals", {}), 26),
+                                         (scroll.get("active_wm_paint_to_end_paint", {}), 28)):
+                      if stats.get("sample_count", 0) < minimum or any(stats.get(k) is None for k in ("median_ms", "p95_ms", "max_ms")):
+                          raise ValueError("insufficient native long-list cadence samples without pixel probes")
+                  dirs = scroll.get("directions", [])
+                  if (len(dirs) != 2 or {d.get("direction") for d in dirs} != {"forward", "reverse"}
+                      or any(d.get("wheel_messages") != 12 or d.get("distinct_scroll_paints", 0) < 14
+                             or d.get("viewport_boundaries_crossed", 0) < 3
+                             or d.get("changes_without_a_new_wheel_message", 0) < 2
+                             or d.get("settled_by_production_clock") is not True for d in dirs)):
+                      raise ValueError("sustained native scrolling did not pass both directions and settle")
+                  dense = scroll.get("dense") or {}
+                  if (dense.get("wheel_messages") != 12 or dense.get("distinct_scroll_paints", 0) < 4
+                      or dense.get("viewport_boundaries_crossed", 0) < 3
+                      or dense.get("whole_batch_posted_before_first_changed_paint") is not True
+                      or dense.get("settled_by_production_clock") is not True
+                      or any(type(dense.get(k)) not in (float, int) or not math.isfinite(dense[k]) or dense[k] < 0
+                             for k in ("posted_span_ms", "first_post_to_first_changed_end_paint_ms",
+                                       "last_input_to_clock_inactive_observation_ms"))):
+                      raise ValueError("dense native wheel batch lacked a real first changed paint or natural settling")
+                  scroll_wakes = report.get("drive_scroll_vblank_wakes")
+                  if type(scroll_wakes) is not int or not 0 <= scroll_wakes <= native:
+                      raise ValueError("the scroll trial did not identify its native vblank evidence")
+              elif sys.argv[2] == "reopen-same-profile":
+                  if set(panes.get("reduced_sections", [])) != expected_panes:
+                      raise ValueError("not all nine Settings sections settled immediately with reduced motion")
+                  if report.get("settings_reopened") is not True:
+                      raise ValueError("the second process did not read the saved background theme")
+                  if report.get("reduced_tab_verified") is not True:
+                      raise ValueError("the reduced-motion Settings tab did not paint immediately")
+              else:
+                  raise ValueError("unexpected Windows smoke launch")
+              for check in checks:
+                  count = report.get(check)
+                  if type(count) is not int or (count != 0 if drive_only else count < len(stages)):
+                      raise ValueError(f"{check} did not cover the expected window transitions")
+          except (OSError, ValueError) as e:
+              print(f"Windows GUI resize evidence failed: {e}", file=sys.stderr)
+              detail = str(e).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=Native Windows GUI evidence::{detail}")
+              raise SystemExit(1) from None
+          print("Native Windows offline library ready; resize passed: " + (", ".join(stages) if not drive_only else "separate run") + "; " +
+                ", ".join(f"{name}={report[name]}" for name in checks))
+          print("Native Search quick results: " + ", ".join(f"{name}={report[name]}" for name in
+                ("search_suggestions_dark", "search_suggestions_light", "search_suggestions_open", "search_suggestions_motion_frames")))
+          print("Native EDIT hover proof: " + ", ".join(f"{name}={report[name]}" for name in
+                ("search_hover_dark", "search_hover_light", "search_hover_outside_checks")))
+          print("Native window refresh and vblank: " + json.dumps({k: report[k] for k in (
+                "motion_clock", "motion_clock_reported_hz", "output_vblank_wakes", "drive_scroll_vblank_wakes",
+                "compositor_clock_wakes", "native_clock_diagnostic", "output_clock_diagnostic")}, sort_keys=True))
+          if initial:
+              print("Native Backups Create evidence: " + json.dumps(report["backups_create"], sort_keys=True))
+          if drive_only:
+              print("Native Drive scrolling and frame pacing (" + ("reference" if uncached_scroll else "cached")
+                    + "): " + json.dumps(report["drive_scroll"], sort_keys=True))
+          print("Native Settings panes and frame pacing (clock=" + report["motion_clock"] + "): " +
+                json.dumps(report["settings_panes"], sort_keys=True))
+          print("Settings exercised: " + str(report["settings_exercised"]) +
+                "; settings persisted after reopen: " + str(report["settings_reopened"]) +
+                "; actually composited entrance frames: " + str(report["motion_paints"]) +
+                "; Settings-tab frames: " + str(report["settings_tab_paints"]) +
+                "; wheel intermediate offsets: " + str(report["scroll_intermediates"]) +
+                "; reduced tab: " + str(report["reduced_tab_verified"]) +
+                "; live HWND Per-Monitor V2 DPI: " + str(report["window_dpi"]))
+          '@
+
+          function Stop-NativeGuiSmoke([string]$launchName, [string]$fallback, [string]$details) {
+            $reported = $details -split '\r?\n' |
+              Where-Object { $_.StartsWith('RE-TeleDrive smoke failed: ') } |
+              Select-Object -Last 1
+            $reason = if ($reported) { $reported.Substring('RE-TeleDrive smoke failed: '.Length).Trim() } else { $fallback }
+            if (-not $reason) { $reason = $fallback }
+            $annotation = $reason.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error title=Native Windows GUI smoke ($launchName)::$annotation"
+            throw "Native Windows GUI smoke ($launchName): $reason"
+          }
+
+          function Invoke-OfflineSmoke([string]$launchName) {
+            $report = Join-Path $profileDir ($launchName + '.resize-smoke.json')
+            if (Test-Path -LiteralPath $report) { throw "Smoke evidence already exists for $launchName." }
+            Write-Host "Launching packaged Windows GUI: $launchName."
+            $start = [System.Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $exe
+            $start.WorkingDirectory = $profileDir
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $true
+            $start.Environment['RE_TELEDRIVE_RESIZE_SMOKE_REPORT'] = $report
+            $start.Environment.Remove('RE_TELEDRIVE_VISUAL_SMOKE_DIR') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_EXPECT_DARK_REOPEN') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_SEARCH_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_DRIVE_SCROLL_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_CREATE_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_MULTISELECT_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_TAB_LATENCY_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_SETTINGS_SCROLL_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_SETTINGS_COLD_SYNTHETIC') | Out-Null
+            $start.Environment.Remove('RE_TELEDRIVE_SCROLL_CACHE_REFERENCE') | Out-Null
+            if ($launchName -eq 'initial-launch') {
+              $start.Environment['RE_TELEDRIVE_VISUAL_SMOKE_DIR'] = $visualFrames
+              $start.Environment['RE_TELEDRIVE_SEARCH_SYNTHETIC'] = '1'
+              $start.Environment['RE_TELEDRIVE_CREATE_SYNTHETIC'] = '1'
+            } elseif ($launchName -eq 'synthetic-multiselect') {
+              $start.Environment['RE_TELEDRIVE_MULTISELECT_SYNTHETIC'] = '1'
+            } elseif ($launchName -in @('long-drive-scroll', 'long-drive-scroll-reference')) {
+              $start.Environment['RE_TELEDRIVE_DRIVE_SCROLL_SYNTHETIC'] = '1'
+            } elseif ($launchName -in @('settings-scroll', 'settings-scroll-reference', 'settings-scroll-cold')) {
+              $start.Environment['RE_TELEDRIVE_SETTINGS_SCROLL_SYNTHETIC'] = '1'
+              if ($launchName -eq 'settings-scroll-cold') {
+                $start.Environment['RE_TELEDRIVE_SETTINGS_COLD_SYNTHETIC'] = '1'
+              }
+            } elseif ($launchName -in @('tabs-polling', 'tabs-event')) {
+              $start.Environment['RE_TELEDRIVE_TAB_LATENCY_SYNTHETIC'] = $launchName.Substring(5)
+            } else {
+              $start.Environment['RE_TELEDRIVE_EXPECT_DARK_REOPEN'] = '1'
+            }
+            if ($launchName -like '*-reference') {
+              $start.Environment['RE_TELEDRIVE_SCROLL_CACHE_REFERENCE'] = '1'
+            }
+            $diagnosticsPath = $null
+            if ($launchName -in @('settings-scroll', 'settings-scroll-reference', 'settings-scroll-cold')) {
+              $diagnosticsPath = Join-Path $env:LOCALAPPDATA ("retd-local-cadence-" + [Guid]::NewGuid().ToString('N') + '.json')
+              $start.ArgumentList.Add('--frame-report')
+              $start.ArgumentList.Add($diagnosticsPath)
+            }
+            $start.ArgumentList.Add('--smoke-test')
+            $start.ArgumentList.Add('--profile')
+            $launchProfile = if ($launchName -eq 'long-drive-scroll') { $scrollProfile }
+              elseif ($launchName -eq 'long-drive-scroll-reference') { $scrollReference }
+              elseif ($launchName -eq 'synthetic-multiselect') { Join-Path $profileDir 'synthetic-multiselect-profile' }
+              elseif ($launchName -in @('tabs-polling', 'tabs-event', 'settings-scroll', 'settings-scroll-reference', 'settings-scroll-cold')) {
+                Join-Path $profileDir ($launchName + '-profile')
+              } else { $profile }
+            $start.ArgumentList.Add($launchProfile)
+            # This run must use neither a connected Telegram account nor application
+            # credentials. The in-process smoke test must verify all four resize
+            # transitions and publish positive evidence; zero exit alone is not enough.
+            foreach ($key in @('TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEDRIVE_CHANNEL_ID', 'TELEDRIVE_SOCKS5')) {
+              $start.Environment.Remove($key) | Out-Null
+            }
+            $proc = [System.Diagnostics.Process]::Start($start)
+            if ($null -eq $proc) { throw 'Failed to start packaged Windows GUI.' }
+            try {
+              $stderr = $proc.StandardError.ReadToEndAsync()
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              $windowAudited = $false
+              while (-not $proc.HasExited -and $clock.ElapsedMilliseconds -lt 55000) {
+                $proc.Refresh()
+                try {
+                  $visibleWindow = $proc.MainWindowHandle -ne [IntPtr]::Zero
+                  $modules = @()
+                  if ($visibleWindow) { $modules = @($proc.Modules) }
+                } catch {
+                  if ($proc.HasExited) { break }
+                  throw
+                }
+                foreach ($module in $modules) {
+                  if ($blocked.IsMatch($module.ModuleName)) { throw "Browser module loaded by Windows smoke test: $($module.ModuleName)." }
+                }
+                Assert-NoBrowserChild $proc.Id $blocked
+                if ($visibleWindow -and $modules.Count -gt 0) { $windowAudited = $true }
+                if ($proc.WaitForExit(75)) { break }
+              }
+              if (-not $proc.HasExited) {
+                $proc.Kill($true)
+                $proc.WaitForExit()
+                $details = if ($stderr.Wait(2000)) { $stderr.Result } else { '' }
+                if ($details) { Write-Host $details }
+                Stop-NativeGuiSmoke $launchName 'The fixture did not finish within 55 seconds.' $details
+              }
+              if ($proc.ExitCode -ne 0) {
+                $details = if ($stderr.Wait(1000)) { $stderr.Result } else { '' }
+                if ($details) { Write-Host $details }
+                Stop-NativeGuiSmoke $launchName "The fixture exited with code $($proc.ExitCode) without a detailed assertion." $details
+              }
+              if (-not $windowAudited) { throw 'The runner did not observe an active, auditable GUI window.' }
+              Write-Host 'App window, loaded modules and descendants sampled; checking the resize evidence.'
+            } finally {
+              try {
+                if (-not $proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+              } finally {
+                $proc.Dispose()
+              }
+            }
+
+            $resizeEvidenceVerifier | python - $report $launchName
+            if ($LASTEXITCODE -ne 0) { throw "Packaged Windows GUI did not prove readiness and resize checks for $launchName." }
+            if ($diagnosticsPath) {
+              $out = Get-Item -LiteralPath $diagnosticsPath -ErrorAction Stop
+              if ($out.Length -gt 16384 -or $out.Length -eq 0) { throw 'Unexpected local diagnostic report size.' }
+              $diag = Get-Content -LiteralPath $diagnosticsPath -Raw | ConvertFrom-Json -ErrorAction Stop
+              if ($diag.summary.schema -ne 1 -or $diag.summary.groups.maximized_settings.wheel.wheel_inputs -lt 2) {
+                throw 'The opt-in local diagnostic did not capture actual maximized Settings wheel input.'
+              }
+              Remove-Item -LiteralPath $diagnosticsPath -ErrorAction Stop
+            }
+          }
+
+          Invoke-OfflineSmoke 'initial-launch'
+          if (-not (Test-Path -LiteralPath $profile -PathType Container)) {
+            throw 'Initial smoke launch did not create its offline profile.'
+          }
+          # Run a separate process after the previous instance exited. Use the
+          # original application profile, not a new/clean profile for this check.
+          Invoke-OfflineSmoke 'reopen-same-profile'
+
+          # This is the exact synthetic root folder created by the real
+          # New Folder dialog in initial-launch, never a seeded fixture row.
+          $createdCatalogPath = Join-Path $profile 'catalog.json'
+          $createdCatalog = Get-Content -LiteralPath $createdCatalogPath -Raw -ErrorAction Stop |
+            ConvertFrom-Json -Depth 32 -ErrorAction Stop
+          $reopenedFolder = @($createdCatalog | Where-Object {
+            $_.name -ceq '__retd-native-create-smoke__' -and
+            $_.folderPath -ceq '/' -and $_.mime -ceq 'inode/directory' -and
+            $_.channelId -ceq 'local' -and -not $_.trashed -and
+            $_.id -like 'folder_*'
+          })
+          if ($reopenedFolder.Count -ne 1) {
+            throw 'Packaged Windows did not persist the exact root folder after exit and reopening the same offline profile.'
+          }
+          Write-Host 'Verified the exact GUI-created local root folder after reopening the same profile.'
+
+          # This trial measures rendering, not disk fsync/import throughput.
+          # Provision only made-up metadata before the EXE opens its ordinary
+          # offline catalog, and never modify the first two launches' profile.
+          $scrollProfile = Join-Path $profileDir 'synthetic-long-drive-profile'
+          New-Item -ItemType Directory -Path $scrollProfile -ErrorAction Stop | Out-Null
+          $synthetic = @(
+            @{ id = 'scroll-folder'; name = 'retd-native-scroll-fixture'; mime = 'inode/directory'; folderPath = '/'; size = 0 }
+            foreach ($i in 0..127) {
+              $id = 'scroll-row-{0:D3}' -f $i
+              @{ id = $id; name = ($id + '.txt'); mime = 'text/plain'; folderPath = '/retd-native-scroll-fixture'; size = 24 }
+            }
+          )
+          ConvertTo-Json -InputObject $synthetic -Depth 3 -Compress |
+            Set-Content -LiteralPath (Join-Path $scrollProfile 'catalog.json') -Encoding utf8NoBOM -ErrorAction Stop
+          $scrollReference = Join-Path $profileDir 'synthetic-long-drive-reference-profile'
+          New-Item -ItemType Directory -Path $scrollReference -ErrorAction Stop | Out-Null
+          Copy-Item -LiteralPath (Join-Path $scrollProfile 'catalog.json') -Destination (Join-Path $scrollReference 'catalog.json') -ErrorAction Stop
+          Invoke-OfflineSmoke 'long-drive-scroll-reference'
+          Invoke-OfflineSmoke 'long-drive-scroll'
+          Invoke-OfflineSmoke 'settings-scroll-reference'
+          Invoke-OfflineSmoke 'settings-scroll-cold'
+          Invoke-OfflineSmoke 'settings-scroll'
+          Invoke-OfflineSmoke 'tabs-polling'
+          Invoke-OfflineSmoke 'tabs-event'
+          Invoke-OfflineSmoke 'synthetic-multiselect'
+
+          function Start-OrdinaryBrandProcess(
+              [string]$brandProfile, [string]$scenario, [string]$brandReport, [bool]$atLogin) {
+            $start = [System.Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $exe
+            $start.WorkingDirectory = $profileDir
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $true
+            foreach ($key in @('TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEDRIVE_CHANNEL_ID',
+                'TELEDRIVE_SOCKS5', 'RE_TELEDRIVE_BRAND_STARTUP_SYNTHETIC',
+                'RE_TELEDRIVE_BRAND_STARTUP_REPORT', 'RE_TELEDRIVE_WELCOME_SYNTHETIC',
+                'RE_TELEDRIVE_WELCOME_FIXTURE_REPORT')) {
+              $start.Environment.Remove($key) | Out-Null
+            }
+            if ($scenario -eq 'welcome-offline') {
+              $start.Environment['RE_TELEDRIVE_WELCOME_SYNTHETIC'] = '1'
+              $start.Environment['RE_TELEDRIVE_WELCOME_FIXTURE_REPORT'] = $brandReport
+            } elseif ($scenario) {
+              $start.Environment['RE_TELEDRIVE_BRAND_STARTUP_SYNTHETIC'] = $scenario
+              $start.Environment['RE_TELEDRIVE_BRAND_STARTUP_REPORT'] = $brandReport
+            }
+            if ($scenario -eq 'visible-light') {
+              # A launcher can request a minimized first ShowWindow.
+              $start.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
+            }
+            $start.ArgumentList.Add('--offline')
+            $start.ArgumentList.Add('--profile')
+            $start.ArgumentList.Add($brandProfile)
+            if ($atLogin) { $start.ArgumentList.Add('--autostart') }
+            # Intentionally no --smoke-test: this is the production startup path.
+            return [System.Diagnostics.Process]::Start($start)
+          }
+
+          function Invoke-OrdinaryBrandStartup([string]$scenario, [string]$tag, [string]$brandProfile) {
+            $brandReport = Join-Path $profileDir ($tag + '.brand-startup.json')
+            if (Test-Path -LiteralPath $brandReport) { throw "A brand/startup proof already exists for $tag." }
+            $atLogin = $scenario.StartsWith('autostart-')
+            $original = Start-OrdinaryBrandProcess $brandProfile $scenario $brandReport $atLogin
+            if ($null -eq $original) { throw "Could not launch ordinary Windows EXE for $tag." }
+            $secondaryProved = $false
+            $lines = [System.Collections.Generic.List[string]]::new()
+            try {
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              $read = $original.StandardError.ReadLineAsync()
+              while ($clock.ElapsedMilliseconds -lt 18000) {
+                if (-not $read.Wait(125)) { continue }
+                $line = $read.Result
+                if ($null -eq $line) { break }
+                $lines.Add($line)
+                if ($line -eq 'Native startup smoke: hidden HWND ready for ordinary reopen') {
+                  if ($scenario -ne 'autostart-restored-dark' -or $secondaryProved) {
+                    throw "Unexpected or repeated tray restore rendezvous in $tag."
+                  }
+                  $second = Start-OrdinaryBrandProcess $brandProfile '' '' $false
+                  if ($null -eq $second) { throw 'Could not reopen the running tray profile.' }
+                  try {
+                    if (-not $second.WaitForExit(6000)) { throw 'Ordinary reopen did not return after signaling the existing process.' }
+                    if ($second.ExitCode -ne 0) { throw "Ordinary reopen exited with $($second.ExitCode)." }
+                    $secondaryProved = $true
+                  } finally {
+                    if (-not $second.HasExited) { $second.Kill($true); $second.WaitForExit() }
+                    $second.Dispose()
+                  }
+                }
+                $read = $original.StandardError.ReadLineAsync()
+              }
+              if (-not $original.WaitForExit(2000)) { throw "Ordinary startup fixture did not finish: $tag." }
+              if ($original.ExitCode -ne 0) { throw "Ordinary startup exited with $($original.ExitCode): $tag." }
+              if ($scenario -eq 'autostart-restored-dark' -and -not $secondaryProved) {
+                throw 'The real second process was not used to restore the existing tray HWND.'
+              }
+            } catch {
+              $detail = $lines -join ' | '
+              Write-Host "::error title=Ordinary Win32 startup ($tag)::$($_.Exception.Message) $detail"
+              throw
+            } finally {
+              if (-not $original.HasExited) { $original.Kill($true); $original.WaitForExit() }
+              $original.Dispose()
+            }
+            $report = Get-Item -LiteralPath $brandReport -ErrorAction Stop
+            if ($report.Length -le 0 -or $report.Length -gt 16384) { throw 'Invalid ordinary startup report size.' }
+            $proof = Get-Content -Raw -LiteralPath $brandReport | ConvertFrom-Json -ErrorAction Stop
+            $expectVisible = $scenario -ne 'autostart-hidden-dark'
+            $expectSavedTray = $scenario -ne 'visible-fresh'
+            if ($proof.schema -ne 1 -or $proof.status -ne 'passed' -or $proof.scenario -ne $scenario -or
+                -not $proof.ordinary_startup_path -or $proof.auth -ne 'offline_ready' -or
+                -not $proof.startup_decided -or $proof.saved_start_minimized -ne $expectSavedTray -or
+                $proof.visible -ne $expectVisible -or $proof.minimized -or
+                $proof.hwnd_caption -ne 'RE-TeleDrive' -or $proof.hwnd_small_icon_pixels -lt 1 -or
+                $proof.hwnd_big_icon_pixels -lt 1) {
+              throw "Ordinary Win32 visibility/profile proof was incomplete: $tag."
+            }
+            if ($expectVisible -and (-not $proof.brand.presented_after_end_paint -or
+                $proof.brand.title -ne 'RE-TeleDrive' -or $proof.brand.icon_pixels_compared -lt 200 -or
+                $proof.brand.icon_ink_pixels -lt 20 -or $proof.brand.title_ink_pixels -lt 20 -or
+                $proof.brand.title_advance_px -gt $proof.brand.title_available_px -or
+                -not $proof.brand.adjacent_hitboxes_intact)) {
+              throw "Actual main-window branding did not match its embedded original resource: $tag."
+            }
+            if (-not $expectVisible -and (-not $proof.tray_installed -or $proof.visible_or_iconic_sample_observed)) {
+              throw 'Explicit saved background launch did not stay hidden with an installed tray shortcut.'
+            }
+            if ($scenario -eq 'autostart-restored-dark' -and (-not $proof.hidden_before_restore -or
+                -not $proof.same_hwnd_after_restore -or -not $proof.tray_installed)) {
+              throw 'Did not prove the same HWND was hidden before manual reopen.'
+            }
+            Write-Host ('Native ordinary brand/startup (' + $tag + '): ' + ($proof | ConvertTo-Json -Compress -Depth 10))
+          }
+
+          $freshBrand = Join-Path $profileDir 'synthetic-brand-fresh'
+          Invoke-OrdinaryBrandStartup 'visible-fresh' 'fresh-no-window-preferences' $freshBrand
+          $darkBrand = Join-Path $profileDir 'synthetic-brand-dark'
+          $lightBrand = Join-Path $profileDir 'synthetic-brand-light'
+          foreach ($entry in @(@{ path = $darkBrand; theme = 'dark' }, @{ path = $lightBrand; theme = 'light' })) {
+            New-Item -ItemType Directory -Path $entry.path -ErrorAction Stop | Out-Null
+            '{"theme":"' + $entry.theme + '","language":"en","startMinimizedToTray":true}' |
+              Set-Content -LiteralPath (Join-Path $entry.path 'settings.json') -Encoding utf8NoBOM -ErrorAction Stop
+            '[]' | Set-Content -LiteralPath (Join-Path $entry.path 'catalog.json') -Encoding utf8NoBOM -ErrorAction Stop
+          }
+          Invoke-OrdinaryBrandStartup 'visible-dark' 'manual-dark-saved-tray' $darkBrand
+          Invoke-OrdinaryBrandStartup 'visible-dark' 'manual-reopen-same-profile' $darkBrand
+          Invoke-OrdinaryBrandStartup 'visible-light' 'manual-light-saved-tray' $lightBrand
+          Invoke-OrdinaryBrandStartup 'autostart-hidden-dark' 'explicit-opt-in-tray' $darkBrand
+          Invoke-OrdinaryBrandStartup 'autostart-restored-dark' 'manual-opens-existing-tray' $darkBrand
+
+          $welcomeProfile = Join-Path $profileDir 'synthetic-welcome-profile'
+          $welcomeReport = Join-Path $profileDir 'welcome-offline.json'
+          $welcome = Start-OrdinaryBrandProcess $welcomeProfile 'welcome-offline' $welcomeReport $false
+          if ($null -eq $welcome) { throw 'Could not launch the isolated native welcome window.' }
+          try {
+            $stderr = $welcome.StandardError.ReadToEndAsync()
+            if (-not $welcome.WaitForExit(12000) -or $welcome.ExitCode -ne 0) {
+              $details = if ($stderr.Wait(500)) { $stderr.Result } else { '' }
+              throw "Native ordinary welcome/Offline interaction failed: $details"
+            }
+          } finally {
+            if (-not $welcome.HasExited) { $welcome.Kill($true); $welcome.WaitForExit() }
+            $welcome.Dispose()
+          }
+          $welcomeFile = Get-Item -LiteralPath $welcomeReport -ErrorAction Stop
+          if ($welcomeFile.Length -le 0 -or $welcomeFile.Length -gt 16384) { throw 'Invalid native welcome report size.' }
+          $proof = Get-Content -Raw -LiteralPath $welcomeReport | ConvertFrom-Json -ErrorAction Stop
+          if ($proof.schema -ne 1 -or $proof.status -ne 'passed' -or $proof.phase -ne 'offline_drive' -or
+              -not $proof.ordinary_packaged_launch -or -not $proof.same_hwnd -or -not $proof.landing_end_paint -or
+              -not $proof.continued_drive_end_paint -or $proof.open_offline_clicks -ne 1 -or
+              $proof.auth_edit_visible -or -not $proof.search_edit_visible -or $proof.live_auth_permitted -or
+              -not $proof.drive_offline_ready -or $proof.isolation -ne 'offline_empty_catalog' -or
+              -not $proof.catalog_unchanged -or -not $proof.landing_pixels.targets_non_overlapping -or
+              $proof.landing_pixels.offline_link.ink_samples -lt 1 -or
+              $proof.landing_pixels.telegram_button.ink_samples -lt 1 -or
+              $proof.drive_brand_pixels.ink_samples -lt 1) {
+            throw 'Actual native welcome button or subsequent local library was not proved offline in the same window.'
+          }
+          Write-Host ('Native ordinary welcome and offline continuation: ' + ($proof | ConvertTo-Json -Compress -Depth 10))
+          Invoke-OrdinaryBrandStartup 'visible-fresh' 'offline-profile-after-welcome' $welcomeProfile
+
+          function Invoke-NativeLogin([string]$scenario, [string]$typedIssue, [int]$attempts) {
+            # Only this process sees this isolated LOCALAPPDATA. Bare invocation
+            # (no --offline, --telegram, --profile, or --smoke-test) is the user path.
+            $privateRoot = Join-Path $env:LOCALAPPDATA ('retd-login-fixture-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $privateRoot -ErrorAction Stop | Out-Null
+            $base = Join-Path $privateRoot 'RE-TeleDrive Native'
+            $local = Join-Path $base 'Offline/default'
+            $live = Join-Path $base 'Telegram/default'
+            $loginReport = Join-Path $privateRoot 'login-evidence.json'
+            $oldCatalog = $null
+            $oldPrefs = $null
+            if ($scenario -eq 'invalid-config-existing') {
+              New-Item -ItemType Directory -Path $local, $live -Force -ErrorAction Stop | Out-Null
+              '[{"id":"preserved-item","name":"keep.txt","folderPath":"/","mime":"text/plain","size":2}]' |
+                Set-Content -LiteralPath (Join-Path $local 'catalog.json') -Encoding utf8NoBOM -ErrorAction Stop
+              '{"theme":"light","language":"en","startMinimizedToTray":true}' |
+                Set-Content -LiteralPath (Join-Path $local 'settings.json') -Encoding utf8NoBOM -ErrorAction Stop
+              '{"theme":"dark","language":"ru"}' |
+                Set-Content -LiteralPath (Join-Path $live 'settings.json') -Encoding utf8NoBOM -ErrorAction Stop
+              $oldCatalog = (Get-FileHash -LiteralPath (Join-Path $local 'catalog.json')).Hash
+              $oldPrefs = (Get-FileHash -LiteralPath (Join-Path $local 'settings.json')).Hash
+            }
+            $start = [System.Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $exe
+            $start.WorkingDirectory = $privateRoot
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $true
+            foreach ($key in @('TELEGRAM_API_ID','TELEGRAM_API_HASH','TELEDRIVE_CHANNEL_ID','TELEDRIVE_SOCKS5',
+                'RE_TELEDRIVE_BRAND_STARTUP_SYNTHETIC','RE_TELEDRIVE_BRAND_STARTUP_REPORT',
+                'RE_TELEDRIVE_WELCOME_SYNTHETIC','RE_TELEDRIVE_WELCOME_FIXTURE_REPORT')) {
+              $start.Environment.Remove($key) | Out-Null
+            }
+            $start.Environment['LOCALAPPDATA'] = $privateRoot
+            if ($scenario -eq 'invalid-config-existing') { $start.Environment['TELEGRAM_API_ID'] = 'fixture-not-an-api-id' }
+            $start.Environment['RE_TELEDRIVE_LOGIN_STARTUP_FIXTURE'] = $scenario
+            $start.Environment['RE_TELEDRIVE_LOGIN_STARTUP_REPORT'] = $loginReport
+            $p = [System.Diagnostics.Process]::Start($start)
+            if ($null -eq $p) { throw "Cannot start packaged Win32 login fixture: $scenario." }
+            try {
+              $stderr = $p.StandardError.ReadToEndAsync()
+              if (-not $p.WaitForExit(42000) -or $p.ExitCode -ne 0) {
+                $detail = if ($stderr.Wait(700)) { $stderr.Result } else { '' }
+                Stop-NativeGuiSmoke $scenario 'The packaged Telegram-first path failed.' $detail
+                throw "Packaged native login failure: $scenario."
+              }
+            } finally {
+              if (-not $p.HasExited) { $p.Kill($true); $p.WaitForExit() }
+              $p.Dispose()
+            }
+            $meta = Get-Item -LiteralPath $loginReport -ErrorAction Stop
+            if ($meta.Length -le 0 -or $meta.Length -gt 16384) { throw "Invalid login evidence: $scenario." }
+            $login = Get-Content -LiteralPath $loginReport -Raw | ConvertFrom-Json -ErrorAction Stop
+            $production = $scenario -in @('missing-config-fresh','invalid-config-existing')
+            $boundary = if ($production) { 'live_path_no_transport' } else { 'synthetic_no_network' }
+            if ($login.schema -ne 1 -or $login.status -ne 'passed' -or $login.scenario -ne $scenario -or
+                $login.mode -ne 'telegram_read_only' -or -not $login.ordinary_packaged_launch -or
+                -not $login.same_hwnd -or -not $login.native_end_paint -or
+                $login.transport_boundary -ne $boundary -or $login.production_configuration_gate -ne $production -or
+                $login.session_authenticated -or $login.search_edit_visible -or
+                $login.transport_attempts -ne $attempts -or $login.typed_issue -ne $typedIssue) {
+              throw "Incomplete native Telegram startup evidence ($scenario): $($login | ConvertTo-Json -Compress -Depth 12)"
+            }
+            if ($production) {
+              $fields = $login.rendered_controls.configured_native_input_witness
+              $language = $login.rendered_controls.native_language_popup_witness
+              if (-not $fields.distinct_edit_hwnds -or -not $fields.api_id_numeric_only -or
+                  -not $fields.api_hash_masked -or -not $fields.numeric_wrong_character_rejected -or
+                  -not $fields.ctrl_a_exact_id_and_hash -or -not $fields.tab_id_to_hash_to_next -or
+                  -not $fields.synthetic_inputs_cleared -or
+                  -not $fields.native_id.glyphs_inside_vertical_clip -or
+                  -not $fields.native_hash.glyphs_inside_vertical_clip -or
+                  ($fields.layout_only_dpi_checks -join ',') -ne '120,144,192' -or
+                  -not $language.shared_sort_popup -or -not $language.native_locale_applied -or
+                  -not $language.mouse_open_hover_escape -or -not $language.keyboard_open_move_select -or
+                  $language.applied_language -eq $language.initial_language) {
+                throw "The native API Edit or shared language menu proof was incomplete: $scenario."
+              }
+            }
+            if ($scenario -in @('phone-ready','phone-ready-dark')) {
+              $flow = $login.phone_flow
+              $compact = $scenario -eq 'phone-ready-dark'
+              $theme = if ($compact) { 'dark' } else { 'light' }
+              if (-not $flow.initial_native_edit_empty -or -not $flow.separate_prefix_initial -or
+                  -not $flow.separate_prefix_after_real_ctrl_a_delete -or -not $flow.separate_prefix_after_real_backspace -or
+                  -not $flow.separate_prefix_restored -or -not $flow.actual_scoped_formatted_paste_normalized -or
+                  -not $flow.actual_second_native_typing_normalized -or
+                  -not $flow.keyboard_change_phone -or -not $flow.mouse_change_phone -or
+                  -not $flow.first_change_phone_render -or -not $flow.second_change_phone_render -or
+                  $flow.actual_compact_layout -ne $compact -or $login.theme -ne $theme -or
+                  $flow.first_code_challenge_generation -lt 1 -or
+                  $flow.second_code_challenge_generation -le $flow.first_code_challenge_generation -or
+                  -not $flow.final_code_challenge_invalidated -or -not $flow.no_code_entered -or
+                  $flow.first_blank_phone_end_paint -le $flow.first_code_end_paint -or
+                  $flow.second_code_end_paint -le $flow.first_blank_phone_end_paint -or
+                  $flow.second_blank_phone_end_paint -le $flow.second_code_end_paint -or
+                  -not $flow.native_pasted_glyph_caret.glyphs_inside_vertical_clip -or
+                  -not $flow.native_retyped_glyph_caret.glyphs_inside_vertical_clip) {
+                throw "Fixed prefix, actual phone navigation, or changed-code-generation proof was incomplete: $scenario."
+              }
+              if ($login.dpi -eq 96 -and
+                  ($flow.native_pasted_glyph_caret.text_line_height_px -le 26 -or
+                   $flow.native_retyped_glyph_caret.text_line_height_px -le 26)) {
+                throw "The phone EDIT did not use a larger actual font than the previous 26 px line: $scenario."
+              }
+            }
+            if ($scenario -eq 'transport-failure-retry' -and
+                ($login.retry.click_pairs -ne 1 -or $login.retry.first_attempt -ne 1 -or $login.retry.second_attempt -ne 2 -or
+                 $login.retry.second_failure_paint_serial -le $login.retry.first_failure_paint_serial)) {
+              throw 'Retry did not complete the next attempt and repaint the same native window.'
+            }
+            if (Test-Path -LiteralPath (Join-Path $live 'account')) {
+              throw 'A no-network login fixture created a Telegram SDK account on disk.'
+            }
+            if ($oldCatalog) {
+              if ((Get-FileHash -LiteralPath (Join-Path $local 'catalog.json')).Hash -ne $oldCatalog -or
+                  (Get-FileHash -LiteralPath (Join-Path $local 'settings.json')).Hash -ne $oldPrefs -or
+                  (Test-Path -LiteralPath (Join-Path $local 'instance.lock'))) {
+                throw 'Bare native launch touched the older offline profile.'
+              }
+            } elseif (Test-Path -LiteralPath $local) {
+              throw 'Bare native launch implicitly created an offline profile.'
+            }
+            Write-Host ('Native packaged Telegram startup (' + $scenario + '): ' + ($login | ConvertTo-Json -Compress -Depth 12))
+          }
+
+          Invoke-NativeLogin 'missing-config-fresh' 'missing_configuration' 0
+          Invoke-NativeLogin 'invalid-config-existing' 'invalid_configuration' 0
+          Invoke-NativeLogin 'transport-failure-retry' 'connection_unavailable' 2
+          Invoke-NativeLogin 'phone-ready' 'none' 3
+          Invoke-NativeLogin 'phone-ready-dark' 'none' 3
+
+          $visualOutput = Join-Path $env:RUNNER_TEMP 're-teledrive-native-visual-check'
+          $dialogEvidence = Join-Path $env:RUNNER_TEMP 're-teledrive-modal-evidence'
+          python native-rs/windows-native/ci/visual.py "$visualFrames" "$visualOutput" --modal-dir "$dialogEvidence"
+          if ($LASTEXITCODE -ne 0) { throw 'The native visual evidence could not be verified.' }
+
+      - name: Upload synthetic dark and light client frames
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RE-TeleDrive-Windows-visual-smoke-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-dark.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-selection.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-light.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/settings-appearance.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/motion-early.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/motion-late.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/tab-early.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/tab-late.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/filter-before.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/filter-pressed.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/folder-modal-early.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/folder-modal-settled.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/folder-modal-exit.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/search-suggestions-early.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/search-suggestions-settled.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/search-suggestions-light-early.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/search-suggestions-light.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-light-96.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-dark-96.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-light-144.png
+            ${{ runner.temp }}/re-teledrive-native-visual-check/drive-dark-144.png
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 7
+
+      - name: Upload only the verified portable files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RE-TeleDrive-Windows-x64-native-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/re-teledrive-native-package/re-teledrive-native.exe
+            ${{ runner.temp }}/re-teledrive-native-package/LICENSE
+            ${{ runner.temp }}/re-teledrive-native-package/ICON-SOURCES.md
+            ${{ runner.temp }}/re-teledrive-native-package/START-RU.md
+            ${{ runner.temp }}/re-teledrive-native-package/FONT-NOTICES.txt
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 14

@@ -1,26 +1,21 @@
-<p align="center"><img src="docs/assets/re-teledrive-mark.png" width="96" height="96" alt="RE-TeleDrive"></p>
-<h1 align="center">RE-TeleDrive</h1>
-<p align="center">A file manager for your Telegram channel, being rebuilt in Rust.</p>
-<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="README.zh-CN.md">简体中文</a></p>
+# RE-TeleDrive
 
-<p align="center">
-  <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="Builds"><img src="docs/assets/badges/builds.svg" width="65" height="20" alt="Builds"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="Source"><img src="docs/assets/badges/source.svg" width="68" height="20" alt="Source"></a>
-  <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
-</p>
+A work-in-progress Rust rewrite of [TeleDrive](https://github.com/senapati484/teledrive), a personal drive backed by your own private Telegram channel. The new code is on [the rust-port branch](https://github.com/saymonpolicity/RE-TeleDrive/tree/rust-port). The original React/Tauri app remains in the repository for comparison and compatibility.
 
-Use folders, search and previews to browse files without digging through a channel's message history. To try the interface, start with a local library: no Telegram account or network connection is required.
+## Try the preview
 
-## Windows only
+- Run the native Rust host and Rust/WASM UI using a local profile. Browse, search and organize files, or upload and download without Telegram in offline mode.
+- A separate Telegram profile supports standard sign-in, drive discovery and guarded transfers. Windows native automatically checks ownership and catalog compatibility before enabling writes. The local web server still requires explicit opt-in. Test against nonessential data after backing up your catalog.
+- Use the optional WebView wrapper on desktop or open the same UI in a browser.
 
-**Windows x64** · [Portable native preview](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Built natively in Rust with Win32/GDI. Zero WebView2 code, no Chromium runtime.
+[Setup](https://github.com/saymonpolicity/RE-TeleDrive/blob/rust-port/native-rs/README.md) · [Быстрый старт](https://github.com/saymonpolicity/RE-TeleDrive/blob/rust-port/native-rs/START-RU.md) · [Feature and migration ledger](https://github.com/saymonpolicity/RE-TeleDrive/blob/rust-port/native-rs/PARITY.md)
 
-For other platforms, see the [original TeleDrive project](https://github.com/senapati484/teledrive).
+## Builds and limits
 
-> [!IMPORTANT]
-> The rewrite is a development preview. Telegram mode is separate and read-only by default. Existing profiles are not migrated automatically; keep a separate copy of important files. CI artifacts expire and are not stable releases.
+[GitHub Actions](https://github.com/saymonpolicity/RE-TeleDrive/actions) shows actual job status and downloadable artifacts from successful jobs. Desktop jobs on Windows x64, Linux x64 and macOS Intel/Apple Silicon prepare portable, unsigned development previews. The base Android and iOS jobs compile reusable core crates only. A separate [Android debug APK workflow](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-android.yml) packages the experimental offline Rust preview for Android ARM64; use an APK artifact only from a successful run. There is no iOS IPA. Upstream installers are not RE-TeleDrive.
 
-## Credits & license
+Feature and visual parity are not complete. Keep the upstream client for production vaults and remote automatic backup. [Validation](https://github.com/saymonpolicity/RE-TeleDrive/blob/rust-port/native-rs/VALIDATION.md) distinguishes verified features and synthetic transfer benchmarks from unmeasured real Telegram throughput and whole-app memory.
 
-Based on [TeleDrive](https://github.com/senapati484/teledrive) by [senapati484 and contributors](https://github.com/senapati484/teledrive/graphs/contributors). The RE-TeleDrive icon is by myself. Licensed under the [GNU GPL v3](LICENSE); see the notices bundled with each build. Not affiliated with Telegram.
+## Credit and license
+
+Based on **TeleDrive** by [senapati484 and contributors](https://github.com/senapati484/teledrive/graphs/contributors). The original [README](https://github.com/senapati484/teledrive/blob/main/README.md), history and notices remain available. Distributed under [GNU GPL v3](LICENSE). Not affiliated with Telegram.

@@ -12,7 +12,7 @@
 
 Folders, search and previews help you find files without scrolling through the channel history. You can start with local storage: it needs neither a Telegram account nor an internet connection.
 
-## Windows only
+## Windows
 
 **Windows x64** · [Portable native version](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). A native interface built with Rust and Win32/GDI: not a single line of WebView2 code, no Chromium.
 

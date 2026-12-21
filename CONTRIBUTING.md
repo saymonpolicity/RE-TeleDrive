@@ -1,119 +1,49 @@
-# Contributing to TeleDrive 🤝
+# Contributing to RE-TeleDrive
 
-First off, thank you for taking the time to contribute! It is contributors like you who keep TeleDrive robust, secure, and accessible for everyone.
+RE-TeleDrive is an open-source Rust rewrite of [TeleDrive](https://github.com/senapati484/teledrive), focused on the native Windows x64 app. Thanks for helping improve it.
 
-By contributing to this project, you agree to abide by the terms of the **GNU GPL-3.0 License** under which TeleDrive is distributed.
+## Get the code
 
----
+You’ll need Git, PowerShell, [Rustup](https://rustup.rs/), and Visual Studio Build Tools with **Desktop development with C++** (the x64 MSVC toolchain and a Windows SDK). The native app does not require Node.js or WebView2.
 
-## 🗺️ How Can I Contribute?
-
-### 1. Reporting Bugs
-- Search the [Issues](https://github.com/senapati484/teledrive/issues) tracker first to ensure the bug hasn't already been reported.
-- If it's a new issue, open a bug report detailing:
-  - Clear steps to reproduce the behavior.
-  - Expected vs. actual results.
-  - Your operating system version (macOS, Windows, Linux, Android).
-  - Relevant logs (e.g., contents of `app_data_dir/vault_state.log` or browser console errors).
-
-### 2. Suggesting Enhancements
-- Open a feature request on the issues page.
-- Explain the use case and why this feature would benefit most TeleDrive users.
-- Mockups or diagrams of the UI design changes are highly welcome!
-
-### 3. Submitting Pull Requests (PRs)
-- **Fork** the repository and create your branch from `main`.
-- Keep changes focused. Avoid mixing unrelated modifications in a single pull request.
-- Ensure all automated checks (lints, compiler verification) pass locally.
-
----
-
-## 🌿 Git Branching Model
-
-Please adhere to the following branch naming conventions:
-- **Features**: `feature/your-feature-name` (e.g., `feature/custom-themes`)
-- **Bug Fixes**: `bugfix/issue-description` (e.g., `bugfix/otp-input-autofocus`)
-- **Documentation**: `docs/update-description` (e.g., `docs/add-api-schema`)
-
----
-
-## 🎨 Coding Standards & Code Quality
-
-To maintain a clean and readable codebase, we require:
-
-### Frontend (React & TypeScript)
-- **Formatting**: Run Prettier to format files before committing.
-- **TypeScript**: Ensure strict type-safety. Do not use `any` unless absolutely necessary (e.g. interfacing with dynamic raw API responses from GramJS).
-- **Styling**: Use Tailwind CSS utility classes. Avoid creating custom inline styles. Respect both **light** and **dark** mode states when editing visual components.
-- **Icons**: Always use `lucide-react` SVG icons. Never use raw emojis as UI icons.
-- **Text & translations**: Never hardcode user-facing text. Add it to `src/i18n/locales/en/<namespace>.json` and read it with `useTranslation("<namespace>")` (or `i18n.t("<namespace>:key")` outside React). Add the same key to every other language folder (e.g. `src/i18n/locales/pt-BR/`). To add a new language, copy the `en` folder, translate the values and register the language in `SUPPORTED_LANGUAGES` in `src/i18n/index.ts`.
-
-### Backend (Rust Core)
-- **Formatting**: Run `cargo fmt` to auto-format Rust files.
-- **Safety**: Ensure there are no compilation warnings. Run `cargo clippy` to check for idiomatic Rust code.
-
----
-
-## 🚀 Local Development Setup
-
-### 1. Prerequisites
-- **Node.js**: `v18.0.0+` (`v20+` LTS recommended)
-- **Rust Toolchain**: Latest stable (`rustup default stable`)
-- Platform C/C++ toolchain (Xcode Command Line Tools on macOS, `build-essential` on Linux)
-
-### 2. Fork & Clone
-```bash
-# Fork the repository on GitHub, then clone your fork:
-git clone https://github.com/your-username/teledrive.git
-cd teledrive
-
-# Or clone the official repository directly:
-git clone https://github.com/senapati484/teledrive.git
-cd teledrive
+```powershell
+git clone --branch folio-native https://github.com/saymonpolicity/RE-TeleDrive.git
+Set-Location RE-TeleDrive
+git switch -c fix/your-change
 ```
 
-### 3. Install Dependencies
-```bash
-npm install
-```
-*(This automatically runs `scripts/patch-telegram.cjs` via `postinstall` to configure GramJS MTProto compatibility for browser and Tauri).*
+Open native code PRs against `folio-native` while it is the active branch. For changes to the repository’s top-level documentation only, start from `main` instead. When you’re ready to share changes, push your branch to your fork and open a [pull request](https://github.com/saymonpolicity/RE-TeleDrive/pulls) against the appropriate base.
 
-### 4. Run Locally
-```bash
-# Launch the desktop application with Tauri v2 hot-reloading:
-npm run tauri dev
+## Build and test on Windows
 
-# Or run the browser frontend dev server:
-npm run dev
-```
+Run these commands from the repository root. The toolchain and target match the [native Windows workflow](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/.github/workflows/re-teledrive-windows-native.yml). Run the native tests in an interactive Windows session: they run one at a time because some share GUI focus.
 
-### 5. Running Tests & Verifying Build
-```bash
-# Run unit and integration tests:
-npm test
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+$target = 'x86_64-pc-windows-msvc'
+$manifest = 'native-rs/windows-native/Cargo.toml'
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 're-teledrive-native-build'
 
-# Verify TypeScript types and production frontend build:
-npm run build
-
-# Verify and test Rust backend:
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path native-rs/Cargo.toml -p re-teledrive --target $target --lib native_folder::tests
+cargo test --locked --manifest-path $manifest -p re-teledrive-native --target $target -- --test-threads=1
+cargo build --locked --release --manifest-path $manifest -p re-teledrive-native --bin re-teledrive-native --target $target
 ```
 
-For a complete module map, MTProto/Schema v3 data flows, `TDE1` E2EE wire layout, and Rust command inventory, review the [**Architecture Guide (docs/ARCHITECTURE.md)**](docs/ARCHITECTURE.md).
+To try the binary without touching your regular profile or signing in to Telegram, use a new local profile:
 
----
+```powershell
+$exe = Join-Path $env:CARGO_TARGET_DIR "$target/release/re-teledrive-native.exe"
+$profile = Join-Path $env:LOCALAPPDATA ('RE-TeleDrive-test-' + [guid]::NewGuid().ToString('N'))
+& $exe --offline --profile $profile
+```
 
-## 📋 Pull Request Checklist
+For an optional automated GUI smoke test and binary checks, see [Native Windows CI](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/CI.md). Use disposable local profiles and sample files. No Telegram credentials are needed; these checks do not validate a live Telegram session.
 
-Before submitting your PR, verify the following:
-- [ ] All tests and build checks pass cleanly:
-  ```bash
-  npm test && npm run build && cargo test --manifest-path src-tauri/Cargo.toml
-  ```
-- [ ] No temporary debug statements (`console.log`, `println!`) remain in production code pathways.
-- [ ] The code runs correctly under both **light** and **dark** themes.
-- [ ] Clickable controls include proper cursor styles (`cursor-pointer`).
-- [ ] New i18n keys exist in all 11 locale folders under `src/i18n/locales/`.
-- [ ] You have updated `README.md`, `docs/ARCHITECTURE.md`, or related docs if your pull request introduces architectural changes, config changes, or new dependencies.
-- [ ] (If visual) Please attach before/after screenshots to your pull request description.
+## Share feedback or open a pull request
+
+- For bugs, include the build or commit, Windows version, steps to reproduce, and what happened versus what you expected. For display or scrolling bugs, include the display scale and refresh rate. If the fork’s issue tracker is unavailable, use a pull request for proposed fixes. For problems reproduced in the original client, use its [issue tracker](https://github.com/senapati484/teledrive/issues).
+- Keep each pull request focused. Say what changed, how you tested it, and what you couldn’t verify. For UI changes, attach before/after images with sample data and check both themes, resizing, and keyboard navigation.
+- Don’t include login codes, API keys, Telegram sessions, private filenames or unredacted logs in public reports. Report security issues privately, not in a public issue or pull request.
+
+RE-TeleDrive is distributed under the [GNU GPL v3](LICENSE). Retain upstream credits and applicable notices when contributing code or artwork. See the [code of conduct](CODE_OF_CONDUCT.md) for community expectations.

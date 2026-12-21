@@ -1,0 +1,26 @@
+<p align="center"><img src="docs/assets/re-teledrive-mark.png" width="96" height="96" alt="RE-TeleDrive"></p>
+<h1 align="center">RE-TeleDrive</h1>
+<p align="center">Файловый менеджер для вашего канала в Telegram. Новая версия на Rust.</p>
+<p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
+<p align="center">
+  <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="Сборки"><img src="docs/assets/badges/builds-ru.svg" width="73" height="20" alt="Сборки"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="Исходный код"><img src="docs/assets/badges/source-ru.svg" width="114" height="20" alt="Исходный код"></a>
+  <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
+</p>
+
+Папки, поиск и предпросмотр помогают находить файлы без прокрутки истории канала. Начать можно с локального хранилища: для него не нужны ни аккаунт Telegram, ни интернет.
+
+## Только Windows
+
+**Windows x64** · [Портативная нативная версия](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Нативный интерфейс на Rust и Win32/GDI: ни строчки кода WebView2, никакого Chromium.
+
+Для других платформ смотрите [оригинальный проект TeleDrive](https://github.com/senapati484/teledrive).
+
+> [!IMPORTANT]
+> Версия на Rust ещё в разработке. Режим Telegram включается отдельно и по умолчанию работает только для чтения. Старые профили автоматически не переносятся. Храните отдельные копии важных файлов. У архивов из CI ограничен срок хранения; это не стабильные релизы.
+
+## Авторы и лицензия
+
+В основе проекта — [TeleDrive](https://github.com/senapati484/teledrive) от [senapati484 и участников проекта](https://github.com/senapati484/teledrive/graphs/contributors). Иконку RE-TeleDrive я сделал сам. Лицензия — [GNU GPL v3](LICENSE); дополнительные уведомления входят в сборки. Проект не связан с Telegram.

@@ -1,0 +1,26 @@
+<p align="center"><img src="docs/assets/re-teledrive-mark.png" width="96" height="96" alt="RE-TeleDrive"></p>
+<h1 align="center">RE-TeleDrive</h1>
+<p align="center">适用于 Telegram 频道的文件管理器，正在用 Rust 重写。</p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <strong>简体中文</strong></p>
+
+<p align="center">
+  <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="下载构建"><img src="docs/assets/badges/builds-zh-CN.svg" width="75" height="20" alt="下载构建"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="源码"><img src="docs/assets/badges/source-zh-CN.svg" width="53" height="20" alt="源码"></a>
+  <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
+</p>
+
+用文件夹、搜索和预览来找文件，不必翻查频道的消息记录。想先体验界面，可以打开本地文件库：无需 Telegram 账号，也不需要联网。
+
+## 仅支持 Windows
+
+**Windows x64** · [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。
+
+如果使用其他平台，请查看[原版 TeleDrive 项目](https://github.com/senapati484/teledrive)。
+
+> [!IMPORTANT]
+> Rust 重写版仍处于预览阶段。Telegram 模式需单独启用，默认只读。旧版配置不会自动迁移，请为重要文件保留独立副本。CI 构建产物有保存期限，不是稳定发行版。
+
+## 致谢与许可
+
+基于 [senapati484 及其贡献者](https://github.com/senapati484/teledrive/graphs/contributors)开发的 [TeleDrive](https://github.com/senapati484/teledrive)。RE-TeleDrive 的图标由我亲自设计。采用 [GNU GPL v3](LICENSE) 许可；其他声明随构建包提供。本项目与 Telegram 无隶属关系。

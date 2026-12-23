@@ -1182,6 +1182,16 @@ impl State {
         let active = frame.zip(l.motion_content());
         let scrolling = self.settings_scroll_pending();
         let can_reuse_layers = active.is_some() && !scrolling;
+        let remember = buffer_damage.is_some()
+            && frame.is_none()
+            && self.scroll_caches_enabled
+            && (!self.smoke || self.smoke_settings_scroll_only && !self.smoke_settings_cold);
+        let remember_drawn = |cache: &mut SettingsRasterCache| {
+            if remember {
+                let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) as usize;
+                cache.remember_drawn(dc, &painter, monitor, scrolling);
+            }
+        };
         if let Ok(mut cache) = self.settings.raster_cache.try_borrow_mut() {
             if !can_reuse_layers {
                 cache.clear_entrance();
@@ -1196,6 +1206,7 @@ impl State {
                         let used = &self.settings.scroll_warm.used_on_motion;
                         used.set(used.get().saturating_add(1));
                     }
+                    remember_drawn(&mut cache);
                     return (true, false, shown_scroll);
                 }
             }
@@ -1235,7 +1246,14 @@ impl State {
         if !composited {
             // Allocation/unsupported device fallback always paints one fully
             // opaque ordinary body; never publish an empty or half tween.
-            return (painter.draw_complete(dc), false, shown_scroll);
+            let drawn = painter.draw_complete(dc);
+            if drawn
+                && remember
+                && let Ok(mut cache) = self.settings.raster_cache.try_borrow_mut()
+            {
+                remember_drawn(&mut cache);
+            }
+            return (drawn, false, shown_scroll);
         }
         (true, true, shown_scroll)
     }

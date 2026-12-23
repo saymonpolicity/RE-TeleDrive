@@ -3630,7 +3630,11 @@ impl ScrollBands {
     }
 
     fn complete(&self) -> bool {
-        self.strips.len() == self.count()
+        self.strips
+            .iter()
+            .map(|(r, _)| (r.h as usize).div_ceil(self.height as usize))
+            .sum::<usize>()
+            == self.count()
     }
 
     fn next_near(&self, y: i32) -> Option<Rect> {
@@ -3644,7 +3648,7 @@ impl ScrollBands {
         (0..count)
             .map(|step| (first.min(count - 1) + step) % count)
             .map(|index| self.bounds.y + index as i32 * self.height)
-            .find(|row| !self.strips.iter().any(|(r, _)| r.y == *row))
+            .find(|row| !self.has_row(*row))
             .map(|row| {
                 Rect::new(
                     self.bounds.x,
@@ -3653,6 +3657,76 @@ impl ScrollBands {
                     (bottom(self.bounds) - row).min(self.height),
                 )
             })
+    }
+
+    fn has_row(&self, y: i32) -> bool {
+        self.strips.iter().any(|(r, _)| r.y <= y && y < bottom(*r))
+    }
+
+    /// A normal, already painted full-width document interval can be kept
+    /// verbatim. No labels, icons, AA or I/O is redone on the message loop.
+    /// Store whole unoccupied logical bands only. All retained pixels count
+    /// against the original document+chrome ceiling; no second cache.
+    unsafe fn remember_drawn(&mut self, dc: HDC, display: Rect, scroll: i32, moving: bool) -> bool {
+        let Some(top) = display.y.checked_add(scroll) else {
+            return false;
+        };
+        let Some(end) = top.checked_add(display.h) else {
+            return false;
+        };
+        if self.complete() || display.x != self.bounds.x || display.w != self.bounds.w {
+            return false;
+        }
+        let first =
+            (top.saturating_sub(self.bounds.y).max(0) as usize).div_ceil(self.height as usize);
+        let mut region: Option<Rect> = None;
+        // One copy of at most 4 MiB when stationary or a single <=448 KiB
+        // band during motion. Never grow a document or allocate more slots.
+        for i in first..self.count() {
+            let y = self.bounds.y + i as i32 * self.height;
+            let h = self.height.min(bottom(self.bounds) - y);
+            if y + h > end {
+                break;
+            }
+            if self.has_row(y) {
+                if region.is_some() {
+                    break;
+                }
+                continue;
+            }
+            let r = region.get_or_insert(Rect::new(display.x, y, display.w, 0));
+            if i64::from(r.h + h) * i64::from(r.w) > 1_048_576 {
+                break;
+            }
+            r.h += h;
+            if moving {
+                break;
+            }
+        }
+        let Some(r) = region.filter(|r| r.h > 0) else {
+            return false;
+        };
+        let Some(bitmap) = (unsafe { Surface::new(dc, r) }) else {
+            return false;
+        };
+        if unsafe {
+            BitBlt(
+                bitmap.dc,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                dc,
+                r.x,
+                r.y - scroll,
+                SRCCOPY,
+            )
+        } == 0
+        {
+            return false;
+        }
+        self.strips.push((r, bitmap));
+        true
     }
 
     unsafe fn prime_one(
@@ -4006,6 +4080,59 @@ impl SettingsRasterCache {
             return ScrollWarmStep::Unavailable;
         }
         ScrollWarmStep::More
+    }
+
+    /// Called only on our private, successfully painted buffer. Never read
+    /// the desktop, a window DC, an animation, focus or the fixed scrollbar.
+    /// Selection of the whole document and reuse across offsets still require
+    /// the same strict normalized paint key and content/monitor checks.
+    pub(crate) unsafe fn remember_drawn(
+        &mut self,
+        dc: HDC,
+        painter: &SettingsPainter<'_>,
+        monitor: usize,
+        moving: bool,
+    ) {
+        let l = painter.layout;
+        if painter.focused.is_some()
+            || dc.is_null()
+            || unsafe { GetObjectType(dc) } != OBJ_MEMDC as u32
+        {
+            return;
+        }
+        let Some((doc, display)) = scroll_document(l) else {
+            return;
+        };
+        if l.scrollbar()
+            .is_some_and(|bar| intersection(bar.track, display).is_some())
+        {
+            return;
+        }
+        let mut clip = RECT::default();
+        if unsafe { GetClipBox(dc, &mut clip) } != SIMPLEREGION as i32
+            || intersection(display, Rect::from_win(clip)) != Some(display)
+        {
+            return;
+        }
+        let Some(key) = (unsafe { scroll_key(dc, painter, monitor, doc) }) else {
+            return;
+        };
+        if self.scroll_rejected == Some(key) {
+            return;
+        }
+        if self.scroll.is_none() && !moving {
+            self.scroll = ScrollRaster::plan(painter, key, doc);
+        }
+        if let Some(raster) = self.scroll.as_mut()
+            && !raster.document.complete()
+            && raster.matches(key, painter)
+        {
+            unsafe {
+                raster
+                    .document
+                    .remember_drawn(dc, display, l.scroll, moving);
+            }
+        }
     }
 
     /// Valid resident strips may be used before the whole bank is ready.
@@ -4867,6 +4994,108 @@ mod tests {
             cache.clear_scroll();
             assert!(cache.scroll.is_none() && cache.scroll_rejected.is_none());
             cache.clear();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settled_viewport_seed_and_scroll_damage_preserve_exact_corners_rail_and_labels() {
+        use crate::motion_surface::tests::Pixels;
+        let snapshot = snapshot();
+        let fixture = example_backup();
+        for (dpi, dark) in [(96, false), (120, true), (144, false)] {
+            let client = Rect::new(0, 0, px(dpi, 930), px(dpi, 350));
+            let make = |y| {
+                SettingsLayout::new_with_status(
+                    client,
+                    dpi,
+                    Section::Backup,
+                    y,
+                    &snapshot,
+                    PanelCaps {
+                        show_backups: true,
+                        ..Default::default()
+                    },
+                    Some(&fixture),
+                    None,
+                )
+            };
+            let start = make(px(dpi, 117));
+            let wanted = make(start.scroll + px(dpi, 35));
+            assert!(wanted.scroll > start.scroll);
+            let colors = Palette::standard(dark);
+            let a = SettingsPainter::new(&start, colors, None);
+            let b = SettingsPainter::new(&wanted, colors, None);
+            let mut cache = SettingsRasterCache::default();
+            let stage = Pixels::new(client.w, client.h);
+            let control = Pixels::new(client.w, client.h);
+            unsafe {
+                assert!(a.draw_complete(stage.dc));
+                // Never retain pixels from a partially occluded source or one
+                // that contains XOR focus. A raw window/desktop DC is excluded too.
+                let saved = SaveDC(stage.dc);
+                assert!(saved > 0);
+                assert!(
+                    ExcludeClipRect(
+                        stage.dc,
+                        start.viewport.x + 48,
+                        start.viewport.y + 48,
+                        start.viewport.x + 60,
+                        start.viewport.y + 60
+                    ) > 1
+                );
+                cache.remember_drawn(stage.dc, &a, 1, false);
+                assert!(cache.scroll.is_none());
+                assert!(RestoreDC(stage.dc, saved) != 0);
+                let focused = SettingsPainter::new(&start, colors, Some(SettingsHit::Back));
+                cache.remember_drawn(stage.dc, &focused, 1, false);
+                assert!(cache.scroll.is_none());
+                cache.remember_drawn(stage.dc, &a, 1, false);
+                let bank = cache
+                    .scroll
+                    .as_ref()
+                    .expect("ordinary fully drawn frame retained");
+                assert_eq!(bank.document.strips.len(), 1);
+                assert!(!bank.ready());
+                let prior_rows = bank.document.strips[0].0;
+                assert!(prior_rows.y > bank.document.bounds.y);
+                assert!(prior_rows.h > bank.document.height);
+                assert!(i64::from(prior_rows.w) * i64::from(prior_rows.h) <= 1_048_576);
+                let dirty = wanted.viewport;
+                let saved = SaveDC(stage.dc);
+                assert!(saved > 0);
+                assert!(
+                    IntersectClipRect(stage.dc, dirty.x, dirty.y, right(dirty), bottom(dirty)) > 1
+                );
+                assert!(cache.paint_scroll(stage.dc, &b, 1));
+                cache.remember_drawn(stage.dc, &b, 1, true);
+                assert!(RestoreDC(stage.dc, saved) != 0);
+                assert!(b.draw_complete(control.dc));
+                let actual = exact_test_bitmap(stage.dc, client);
+                let expected = exact_test_bitmap(control.dc, client);
+                if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                    panic!(
+                        "seeded viewport vs full frame at {dpi} DPI, ({},{}): {:06x} != {:06x}",
+                        i % client.w as usize,
+                        i / client.w as usize,
+                        actual[i],
+                        expected[i]
+                    );
+                }
+                let bank = cache.scroll.as_ref().unwrap();
+                assert!(
+                    bank.document.strips.len() <= 2,
+                    "at most one extra band per moving frame"
+                );
+                assert!(
+                    bank.document
+                        .strips
+                        .iter()
+                        .skip(1)
+                        .all(|(r, _)| intersection(*r, prior_rows).is_none()
+                            && r.h <= bank.document.height)
+                );
+            }
         }
     }
 

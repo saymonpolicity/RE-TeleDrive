@@ -60,17 +60,23 @@ pub(crate) fn generate_random_id() -> i64 {
     static LAST_ID: AtomicI64 = AtomicI64::new(0);
 
     if LAST_ID.load(Ordering::SeqCst) == 0 {
-        let now = SystemTime::now()
+        let now = (SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("system time is before epoch")
-            .as_nanos() as i64;
+            .unwrap_or_default()
+            .as_nanos() as i64)
+            .max(1);
 
-        LAST_ID
-            .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
-            .unwrap();
+        let _ = LAST_ID.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     LAST_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+fn ping_timed_out(pending_ping_since: Option<Instant>, now: Instant) -> bool {
+    pending_ping_since.is_some_and(|since| {
+        now.saturating_duration_since(since)
+            >= Duration::from_secs(u64::from(NO_PING_DISCONNECT as u32))
+    })
 }
 
 /// Manages enqueuing requests, matching them to their response, and IO.
@@ -81,6 +87,7 @@ pub struct Sender<T: Transport, M: Mtp> {
     addr: ServerAddr,
     requests: Vec<Request>,
     next_ping: Instant,
+    pending_ping_since: Option<Instant>,
 
     // Transport-level buffers and positions
     read_buffer: Vec<u8>,
@@ -130,6 +137,7 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
             addr,
             requests: vec![],
             next_ping: Instant::now() + PING_DELAY,
+            pending_ping_since: None,
 
             read_buffer: vec![0; MAXIMUM_DATA],
             read_tail: 0,
@@ -180,7 +188,8 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
                 Ok(x) => break x,
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Closed) => {
-                    panic!("request channel dropped before receiving a result")
+                    warn!("request channel dropped before receiving a result");
+                    break Err(InvocationError::Dropped);
                 }
             }
         }
@@ -214,8 +223,7 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
                 })
             }
             _ = sleep => {
-                self.on_ping_timeout();
-                Ok(Vec::new())
+                self.on_ping_timeout().map(|()| Vec::new())
             }
         };
 
@@ -288,6 +296,7 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
             )));
         }
 
+        self.pending_ping_since = None;
         self.read_tail += n;
         trace!("read {} bytes from the network", n);
         trace!("trying to unpack buffer of {} bytes...", self.read_tail);
@@ -348,8 +357,20 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
         }
     }
 
-    /// Handle a ping timeout, meaning we need to enqueue a new ping request.
-    fn on_ping_timeout(&mut self) {
+    /// Handle a ping timeout, enforcing a read deadline and enqueueing a new ping request.
+    fn on_ping_timeout(&mut self) -> Result<(), ReadError> {
+        let now = Instant::now();
+        if ping_timed_out(self.pending_ping_since, now) {
+            warn!(
+                "closing stale connection after {}s without incoming data",
+                NO_PING_DISCONNECT
+            );
+            return Err(ReadError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "keepalive ping timed out",
+            )));
+        }
+
         let ping_id = generate_random_id();
         debug!("enqueueing keepalive ping {}", ping_id);
         let (tx, _rx) = oneshot::channel();
@@ -361,7 +382,11 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
             .to_bytes(),
             tx,
         );
-        self.next_ping = Instant::now() + PING_DELAY;
+        let pending_since = *self.pending_ping_since.get_or_insert(now);
+        self.next_ping =
+            (pending_since + Duration::from_secs(u64::from(NO_PING_DISCONNECT as u32)))
+                .min(now + PING_DELAY);
+        Ok(())
     }
 
     /// Handle errors that occured while performing I/O.
@@ -493,11 +518,17 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
                 RequestState::Serialized(pair)
                     if pair.msg_id == bad_msg.msg_id || pair.container_msg_id == bad_msg.msg_id =>
                 {
-                    panic!(
+                    warn!(
                         "bad msg for unsent request {:?}: {}",
                         bad_msg.msg_id,
                         bad_msg.description()
                     );
+                    if bad_msg.retryable() {
+                        self.requests[i].state = RequestState::NotSerialized;
+                    } else {
+                        let req = self.requests.swap_remove(i);
+                        drop(req.result.send(Err(InvocationError::Dropped)));
+                    }
                 }
                 RequestState::Sent(pair)
                     if pair.msg_id == bad_msg.msg_id || pair.container_msg_id == bad_msg.msg_id =>
@@ -559,7 +590,8 @@ impl<T: Transport, M: Mtp> Sender<T, M> {
         for i in 0..self.requests.len() {
             match &self.requests[i].state {
                 RequestState::Serialized(pair) if pair.msg_id == msg_id => {
-                    panic!("got response {msg_id:?} for unsent request {pair:?}");
+                    warn!("got response {msg_id:?} for unsent request {pair:?}");
+                    return Some(self.requests.swap_remove(i));
                 }
                 RequestState::Sent(pair) if pair.msg_id == msg_id => {
                     return Some(self.requests.swap_remove(i));
@@ -621,6 +653,7 @@ pub async fn generate_auth_key<T: Transport>(
             .finish(auth_key),
         requests: sender.requests,
         next_ping: Instant::now() + PING_DELAY,
+        pending_ping_since: None,
         read_buffer: sender.read_buffer,
         read_tail: sender.read_tail,
         write_buffer: sender.write_buffer,
@@ -636,4 +669,27 @@ pub async fn connect_with_auth<T: Transport>(
     auth_key: [u8; 256],
 ) -> Result<Sender<T, mtp::Encrypted>, io::Error> {
     Sender::connect(transport, mtp::Encrypted::build().finish(auth_key), addr).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_random_id_returns_positive_increasing_values() {
+        let first = generate_random_id();
+        let second = generate_random_id();
+        assert!(first > 0);
+        assert!(second > first);
+    }
+
+    #[test]
+    fn ping_deadline_triggers_only_after_no_ping_disconnect() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(u64::from(NO_PING_DISCONNECT as u32));
+
+        assert!(!ping_timed_out(None, start + limit));
+        assert!(!ping_timed_out(Some(start), start + limit - Duration::from_secs(1)));
+        assert!(ping_timed_out(Some(start), start + limit));
+    }
 }

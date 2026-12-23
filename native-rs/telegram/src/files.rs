@@ -309,9 +309,70 @@ fn comparison_raw(raw: &tl::types::Message) -> bool {
         && !raw.paid_suggested_post_ton
         && !raw.video_processing_pending
 }
-/// Returns `true` when `actual` matches `wanted`, allowing Telegram's
-/// server-side truncation of long filenames (>60 characters) while still
-/// requiring exact equality for normal names.
+const TELEGRAM_MAX_WIRE_NAME_BYTES: usize = 60;
+const MAX_WIRE_EXT_BYTES: usize = 11;
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Returns a deterministic, Telegram-safe filename (≤60 UTF-8 bytes) for
+/// `DocumentAttributeFilename`. Short names are borrowed unchanged; long names
+/// are normalized to pure ASCII with an FNV-1a hash suffix while keeping a
+/// valid trailing extension so Telegram will not rewrite or truncate them.
+pub fn telegram_wire_filename(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && (1..=MAX_WIRE_EXT_BYTES).contains(&e.len())
+                && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (name, None),
+    };
+    let hash = fnv1a_32(name.as_bytes());
+    let suffix = match ext {
+        Some(e) => format!("_{hash:08x}.{e}"),
+        None => format!("_{hash:08x}"),
+    };
+    let max_prefix = TELEGRAM_MAX_WIRE_NAME_BYTES.saturating_sub(suffix.len());
+    let mut prefix = String::with_capacity(max_prefix);
+    let mut pending_sep = false;
+    for b in stem.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if pending_sep && !prefix.is_empty() {
+                if prefix.len() >= max_prefix {
+                    break;
+                }
+                prefix.push('_');
+            }
+            if prefix.len() >= max_prefix {
+                break;
+            }
+            prefix.push(char::from(b));
+            pending_sep = false;
+        } else if !prefix.is_empty() {
+            pending_sep = true;
+        }
+    }
+    let trimmed = prefix.trim_end_matches('_');
+    let base = if trimmed.is_empty() { "file" } else { trimmed };
+    std::borrow::Cow::Owned(format!("{base}{suffix}"))
+}
+
+/// Returns `true` when `actual` matches `wanted`, allowing both our
+/// deterministic ≤60-byte wire filename and Telegram's server-side truncation
+/// of previously uploaded long filenames while requiring exact equality for
+/// normal names.
 pub fn document_name_matches(wanted: &str, actual: &str) -> bool {
     if actual.is_empty() || actual.contains(['/', '\\', '\0']) {
         return false;
@@ -319,17 +380,22 @@ pub fn document_name_matches(wanted: &str, actual: &str) -> bool {
     if actual == wanted {
         return true;
     }
-    if wanted.len() > 60 && actual.len() < wanted.len() && actual.chars().count() >= 16 {
-        if wanted.starts_with(actual) {
+    if wanted.len() > TELEGRAM_MAX_WIRE_NAME_BYTES {
+        if actual == telegram_wire_filename(wanted).as_ref() {
             return true;
         }
-        if let (Some((w_stem, w_ext)), Some((a_stem, a_ext))) =
-            (wanted.rsplit_once('.'), actual.rsplit_once('.'))
-            && a_ext.eq_ignore_ascii_case(w_ext)
-        {
-            let trimmed = a_stem.trim_end_matches(['_', '-', '.', ' ']);
-            if trimmed.chars().count() >= 12 && w_stem.starts_with(trimmed) {
+        if actual.len() < wanted.len() && actual.chars().count() >= 16 {
+            if wanted.starts_with(actual) {
                 return true;
+            }
+            if let (Some((w_stem, w_ext)), Some((a_stem, a_ext))) =
+                (wanted.rsplit_once('.'), actual.rsplit_once('.'))
+                && a_ext.eq_ignore_ascii_case(w_ext)
+            {
+                let trimmed = a_stem.trim_end_matches(['_', '-', '.', ' ']);
+                if trimmed.chars().count() >= 12 && w_stem.starts_with(trimmed) {
+                    return true;
+                }
             }
         }
     }
@@ -561,9 +627,10 @@ impl Telegram {
         self.start_transfer()
             .map_err(UploadAttemptError::before_send)?;
         let mut exact = source.take(size as u64);
+        let wire_name = telegram_wire_filename(name).into_owned();
         let upload = self
             .download_client
-            .upload_stream(&mut exact, size, name.to_owned())
+            .upload_stream(&mut exact, size, wire_name)
             .await
             .map_err(|e| {
                 if let Some(rpc) = e
@@ -1388,6 +1455,70 @@ mod tests {
         assert!(!Error::Protocol(rpc(420, "FLOOD_WAIT", Some(12))).is_transient_upload_error());
         assert!(!Error::Invalid("staged file changed").is_transient_upload_error());
     }
+    #[test]
+    fn telegram_wire_filename_preserves_short_and_normalizes_long_names() {
+        let short = "photo-01.jpeg";
+        assert!(matches!(
+            telegram_wire_filename(short),
+            std::borrow::Cow::Borrowed("photo-01.jpeg")
+        ));
+
+        for (long, expected_ext) in [
+            (
+                "Snapshot.png - 012345 sample_name caption_here extra_text! more words_and-dashes.jpeg",
+                ".jpeg",
+            ),
+            (
+                "Clip-Title-v1.2.3-A-Very-Long-Recording-Name-For-Upload-Test-1080p-H264.mp4",
+                ".mp4",
+            ),
+            (
+                "Archive-With-Many-Separators_and.dots_exceeding_sixty_bytes_limit_final.part001",
+                ".part001",
+            ),
+        ] {
+            assert!(long.len() > TELEGRAM_MAX_WIRE_NAME_BYTES);
+            let wire = telegram_wire_filename(long);
+            assert!(wire.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES);
+            assert!(wire.ends_with(expected_ext));
+            assert!(wire.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'));
+            assert!(document_name_matches(long, &wire));
+            assert_eq!(wire, telegram_wire_filename(long));
+        }
+
+        // Long non-ASCII name falls back to "file_{hash}.{ext}" within 60 bytes.
+        let cyrillic = "ОченьДлинноеИмяФайлаНаКириллицеДляПроверкиОбрезкиИХэшированияТелеграма.png";
+        assert!(cyrillic.len() > TELEGRAM_MAX_WIRE_NAME_BYTES);
+        let cyrillic_wire = telegram_wire_filename(cyrillic);
+        assert!(cyrillic_wire.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES);
+        assert!(cyrillic_wire.starts_with("file_"));
+        assert!(cyrillic_wire.ends_with(".png"));
+        assert!(document_name_matches(cyrillic, &cyrillic_wire));
+
+        // Distinct long names sharing a 70-char prefix produce distinct wire names and don't cross-match.
+        let prefix = "shared_prefix_".repeat(5);
+        let a = format!("{prefix}alpha.jpeg");
+        let b = format!("{prefix}beta.jpeg");
+        let wa = telegram_wire_filename(&a);
+        let wb = telegram_wire_filename(&b);
+        assert_ne!(wa, wb);
+        assert!(document_name_matches(&a, &wa));
+        assert!(!document_name_matches(&a, &wb));
+
+        // comparison_doc accepts a server document carrying the deterministic wire filename.
+        let mut doc = doc_fixture();
+        if let Some(tl::enums::Document::Document(ref mut inner)) = doc.document {
+            inner.attributes = vec![
+                tl::types::DocumentAttributeFilename {
+                    file_name: wa.into_owned(),
+                }
+                .into(),
+            ];
+        }
+        assert!(comparison_doc(&doc, Some(&a), 3));
+        assert!(!comparison_doc(&doc, Some(&b), 3));
+    }
+
     #[test]
     fn document_name_matches_accepts_only_long_name_truncation() {
         let long = "a_very_long_camera_export_filename_with_many_characters_0123456789_abcdef_987654321.jpeg";

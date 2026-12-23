@@ -21,7 +21,11 @@ pub const MAX_SELECTION_METADATA: usize = 64 * 1024 * 1024;
 
 pub struct SelectedSource {
     seen: Metadata,
-    open: Box<dyn FnOnce() -> std::io::Result<File> + Send + Sync>,
+    open: Opener,
+}
+enum Opener {
+    Pinned(File),
+    Deferred(Box<dyn FnOnce() -> std::io::Result<File> + Send + Sync>),
 }
 impl SelectedSource {
     pub fn new(
@@ -30,14 +34,20 @@ impl SelectedSource {
     ) -> Self {
         Self {
             seen,
-            open: Box::new(open),
+            open: Opener::Deferred(Box::new(open)),
         }
     }
     pub fn from_file(file: File) -> std::io::Result<Self> {
-        Ok(Self::new(file.metadata()?, move || Ok(file)))
+        Ok(Self {
+            seen: file.metadata()?,
+            open: Opener::Pinned(file),
+        })
     }
     pub fn open(self) -> std::io::Result<File> {
-        (self.open)()
+        match self.open {
+            Opener::Pinned(file) => Ok(file),
+            Opener::Deferred(open) => open(),
+        }
     }
 }
 const MAX_CATALOG_PATH_BYTES: usize = 8192;
@@ -85,12 +95,18 @@ pub enum LocalFolderImportError {
     /// Telegram may have accepted files before the catalog was confirmed.
     RemoteUnverified,
     RemoteFileLimit,
+    CatalogCapacity,
+    LocalCatalogCapacity,
     /// Catalog publication may have happened; reopen to check before retrying.
     PublicationUnverified,
 }
 impl std::fmt::Display for LocalFolderImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::LocalCatalogCapacity => "the local catalog would exceed its stable storage limit",
+            Self::CatalogCapacity => {
+                "the selected upload would exceed the safely verifiable channel history"
+            }
             Self::RemoteUnverified => "check the channel and refresh before retrying",
             Self::RemoteFileLimit => {
                 "Telegram cannot upload an empty document or represent this many segments"
@@ -380,10 +396,15 @@ pub(crate) fn plan(
         for component in parent_parts {
             parent = cat::join_path(&parent, component);
         }
-        let record = if let Some((handle, expected)) = source {
+        let record = if let Some((mut handle, expected)) = source {
             let id = Uuid::new_v4().to_string();
             if existing_blob_ids.contains(id.as_str()) {
                 return Err("the folder import would reuse an existing object identity".into());
+            }
+            // An explicit held capability still names the same file after a rename.
+            // A deferred capability instead retains the metadata captured by the walker.
+            if let Opener::Pinned(f) = &handle.open {
+                handle.seen = f.metadata()?;
             }
             observed_source(&handle.seen, expected)?;
             let record = file_record(&parent, name, &id, expected, now);
@@ -435,8 +456,10 @@ fn ordinary_private_object_dir(path: &Path) -> Result<(), E> {
 }
 async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath), E> {
     let staged = NamedTempFile::new_in(dir).map_err(|_| "cannot stage a private folder payload")?;
-    let SelectedSource { seen, open } = payload.source;
-    let mut source = tokio::fs::File::from_std(tokio::task::spawn_blocking(open).await??);
+    let seen = payload.source.seen.clone();
+    let mut source = tokio::fs::File::from_std(
+        tokio::task::spawn_blocking(move || payload.source.open()).await??,
+    );
     let before = source.metadata().await?;
     source_unchanged(&seen, &before, payload.expected)?;
     source.seek(SeekFrom::Start(0)).await?;
@@ -478,6 +501,20 @@ impl UploadSource {
 
 impl UploadBatch {
     pub(crate) fn prepare(&mut self, channel: i64) -> Result<(), E> {
+        // Check the entire ticket count before constructing per-part placeholder arrays.
+        // Otherwise huge sparse files could exhaust memory before the history guard runs.
+        let mut documents = 0usize;
+        for row in self.records.iter().filter(|r| !r.is_dir()) {
+            documents = documents
+                .checked_add(usize::try_from(segment_count(
+                    row.number("size"),
+                    DOCUMENT_BYTES,
+                )?)?)
+                .ok_or(LocalFolderImportError::CatalogCapacity)?;
+            if !crate::commit::history_has_room(0, documents) {
+                return Err(LocalFolderImportError::CatalogCapacity.into());
+            }
+        }
         let mut payloads = self.payloads.iter();
         for row in &mut self.records {
             row.set("channelId", channel.to_string());
@@ -580,6 +617,21 @@ fn segment_count(size: u64, chunk: u64) -> Result<u64, E> {
 }
 
 impl Plan {
+    pub(crate) fn check_local_catalog(&self, current: &[cat::TeleFile]) -> Result<(), E> {
+        // Matches serde_json's compact JSON array as used by storage::file_json.
+        // Preflight before persisting blobs rather than leaving orphaned copies on a known failure.
+        let mut bytes = 2u64;
+        for (i, row) in current.iter().chain(&self.records).enumerate() {
+            bytes = bytes
+                .saturating_add(u64::try_from(serde_json::to_vec(row)?.len())?)
+                .saturating_add(u64::from(i != 0));
+            if bytes > storage::LIMIT {
+                return Err(LocalFolderImportError::LocalCatalogCapacity.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn stage_remote(
         self,
         profile: &Path,

@@ -2210,7 +2210,11 @@ async fn io_action(
                 );
                 if let Err(err) = session.upload_path(path, folder.as_deref()).await {
                     let reason = match err.downcast_ref::<LocalFolderImportError>() {
-                        Some(LocalFolderImportError::RemoteFileLimit) => l.text(
+                        Some(LocalFolderImportError::CatalogCapacity) => l.text(
+                    "Not enough room in the channel history that this client can verify.",
+                    "Загрузка превысит доступный для проверки размер истории канала.",
+                ),
+                Some(LocalFolderImportError::RemoteFileLimit) => l.text(
                             "Telegram requires nonempty files and at most 65,536 parts per file.",
                             "Для Telegram файл должен быть непустым и содержать не более 65 536 частей.",
                         ),
@@ -2324,7 +2328,22 @@ async fn io_action(
             };
             let result = if m.frame.mode.is_telegram() {
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
-                session.upload_folder(tree, folder.as_deref()).await
+                session
+                    .upload_folder_with_progress(
+                        tree,
+                        folder.as_deref(),
+                        |file, total, part, parts| {
+                            progress(
+                                out,
+                                format!(
+                                    "{} {file}/{total} · {} {part}/{parts}",
+                                    l.text("Uploading file", "Загрузка файла"),
+                                    l.text("part", "часть")
+                                ),
+                            );
+                        },
+                    )
+                    .await
             } else {
                 progress(out, l.text("Copying the folder…", "Копируем папку…").into());
                 session.import_local_folder(tree, folder.as_deref()).await
@@ -2344,7 +2363,15 @@ async fn io_action(
                             "Часть документов уже может быть в Telegram. Проверьте канал и обновите диск перед повтором.",
                         )
                     }
-                    Some(LocalFolderImportError::RemoteFileLimit) => l.text(
+                    Some(LocalFolderImportError::LocalCatalogCapacity) => l.text(
+                        "The local catalog would exceed 128 MiB. Nothing was copied.",
+                        "Локальный каталог превысит 128 МиБ. Ничего не скопировано.",
+                    ),
+                    Some(LocalFolderImportError::CatalogCapacity) => l.text(
+                    "Not enough room in the channel history that this client can verify.",
+                    "Загрузка превысит доступный для проверки размер истории канала.",
+                ),
+                Some(LocalFolderImportError::RemoteFileLimit) => l.text(
                         "Telegram requires nonempty files and at most 65,536 parts per file. Nothing was sent.",
                         "Для Telegram файл должен быть непустым и содержать не более 65 536 частей. Ничего не отправлено.",
                     ),

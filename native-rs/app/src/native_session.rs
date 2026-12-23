@@ -515,17 +515,31 @@ impl Session {
         self.app.native_upload(local_read_path, folder_id).await
     }
 
-    /// Stage the whole selection before sending to a verified owned channel.
+    /// Queue the complete selection; stage and send one file at a time.
     pub async fn upload_folder(
         &mut self,
         tree: LocalFolderTree,
         folder_id: Option<&str>,
     ) -> Result<LocalFolderImportReport, SessionError> {
-        self.app.native_upload_folder(tree, folder_id).await
+        self.upload_folder_with_progress(tree, folder_id, |_, _, _, _| {})
+            .await
+    }
+
+    /// Reports the 1-based current file and segment, and their respective totals.
+    /// Delivery progress does not mean that the new catalog has been published.
+    pub async fn upload_folder_with_progress(
+        &mut self,
+        tree: LocalFolderTree,
+        folder_id: Option<&str>,
+        progress: impl FnMut(usize, usize, u64, u64) + Send,
+    ) -> Result<LocalFolderImportReport, SessionError> {
+        self.app
+            .native_upload_folder(tree, folder_id, progress)
+            .await
     }
 
     /// Atomically adds a complete tree and its empty folders to the local
-    /// catalog. The selected sources are consumed open handles, never paths.
+    /// catalog. The selected sources are capabilities relative to the selected root, never ambient paths.
     /// Live (including recovery) rejects this before inspecting the tree.
     pub async fn import_local_folder(
         &mut self,

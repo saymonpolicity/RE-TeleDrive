@@ -1153,7 +1153,7 @@ impl State {
     }
 
     pub(super) unsafe fn paint_settings(&self, h: HWND, dc: HDC) {
-        self.paint_settings_frame(h, dc, self.settings_body_frame());
+        self.paint_settings_frame(h, dc, self.settings_body_frame(), None);
     }
 
     pub(super) unsafe fn paint_settings_frame(
@@ -1161,8 +1161,22 @@ impl State {
         h: HWND,
         dc: HDC,
         frame: Option<crate::motion::Frame>,
+        buffer_damage: Option<Rect>,
     ) -> (bool, bool, Option<super::scroll_host::ScrollPresentation>) {
         let l = self.settings_layout(h);
+        // A window-owned private full-client scratch DC (including its brush
+        // origin) is kept; publish is still one clipped blit. WM_PAINT for
+        // a pure scroll covers the real viewport, not the fixed navigation.
+        // All repaintable pixels, including rounded corners and the rail,
+        // are drawn normally from the current layout. Keyboard XOR focus
+        // depends on full-frame text ink; keep its canonical path.
+        if frame.is_none()
+            && self.settings.focus.is_none()
+            && let Some(dirty) = buffer_damage.filter(|r| covers_damage(l.viewport, *r))
+            && IntersectClipRect(dc, dirty.x, dirty.y, dirty.right(), dirty.bottom()) <= 1
+        {
+            return (false, false, None);
+        }
         let shown_scroll = self.settings_scroll_presentation(&l);
         let painter = SettingsPainter::new(&l, self.colors, self.settings.focus);
         let active = frame.zip(l.motion_content());

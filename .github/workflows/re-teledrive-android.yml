@@ -1,17 +1,8 @@
-name: RE-TeleDrive Android debug APK
+name: Legacy Android preview (manual)
+
 on:
-  push:
-    branches: [rust-port]
-    paths:
-      - "native-rs/**"
-      - ".github/workflows/re-teledrive-android.yml"
   workflow_dispatch:
-    inputs:
-      abis:
-        description: "ABI profile: ARM64 phone APK or four-ABI universal APK"
-        type: choice
-        options: [arm64, universal]
-        default: arm64
+
 permissions:
   contents: read
 concurrency:

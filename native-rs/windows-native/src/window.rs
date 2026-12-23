@@ -714,9 +714,9 @@ impl State {
             crate::window_lifecycle::record(crate::window_lifecycle::Event::StorageWorkerStopped);
         }
         if changed {
-            let gen = self.ctl.snapshot().transfers.generation;
-            if gen != self.transfer_generation {
-                self.transfer_generation = gen;
+            let generation = self.ctl.snapshot().transfers.generation;
+            if generation != self.transfer_generation {
+                self.transfer_generation = generation;
                 self.transfer_minimized = false;
                 self.transfer_scroll = 0;
             }

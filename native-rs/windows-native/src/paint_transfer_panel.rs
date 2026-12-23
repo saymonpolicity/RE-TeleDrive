@@ -141,6 +141,7 @@ impl TransferPanelLayout {
         f: &Fonts,
         p: Palette,
     ) {
+        unsafe {
         let (card_bg, header_bg, border, divider, brand, emerald, danger, muted, pill_bg, hover_bg) =
             if p.dark {
                 (
@@ -422,6 +423,7 @@ impl TransferPanelLayout {
             text(dc, more_r, &label, f.small, muted, true);
         }
         RestoreDC(dc, clip);
+        }
     }
 }
 
@@ -492,49 +494,54 @@ fn header_title(
 }
 
 unsafe fn paint_progress_bar(dc: HDC, bar: Rect, pct: u8, track: u32, fill: u32) {
-    let rad = (bar.h / 2).max(1);
-    round(dc, bar, rad, track);
-    let clamped = pct.min(100);
-    if clamped > 0 {
-        let fw = ((i64::from(bar.w) * i64::from(clamped)) / 100).max(i64::from(bar.h)) as i32;
-        round(dc, Rect::new(bar.x, bar.y, fw.min(bar.w), bar.h), rad, fill);
+    unsafe {
+        let rad = (bar.h / 2).max(1);
+        round(dc, bar, rad, track);
+        let clamped = pct.min(100);
+        if clamped > 0 {
+            let fw =
+                ((i64::from(bar.w) * i64::from(clamped)) / 100).max(i64::from(bar.h)) as i32;
+            round(dc, Rect::new(bar.x, bar.y, fw.min(bar.w), bar.h), rad, fill);
+        }
     }
 }
 
 unsafe fn draw_ring(dc: HDC, slot: Rect, pct: u8, fg: u32, track: u32, stroke: i32) {
-    let inset = stroke.max(1);
-    let r = slot.inset(inset, inset);
-    if r.w < 4 || r.h < 4 {
-        return;
-    }
-    let null_brush = GetStockObject(NULL_BRUSH);
-    let old_brush = SelectObject(dc, null_brush);
-    let track_pen = CreatePen(PS_SOLID, stroke, track);
-    let old_pen = SelectObject(dc, track_pen);
-    Ellipse(dc, r.x, r.y, r.right(), r.bottom());
-    SelectObject(dc, old_pen);
-    DeleteObject(track_pen);
-
-    if pct > 0 {
-        let fg_pen = CreatePen(PS_SOLID, stroke, fg);
-        let prev = SelectObject(dc, fg_pen);
-        let cx = r.x + r.w / 2;
-        let cy = r.y + r.h / 2;
-        let angle = std::f64::consts::FRAC_PI_2
-            - (f64::from(pct.min(100)) / 100.0) * std::f64::consts::TAU;
-        let rx = f64::from(r.w) / 2.0;
-        let ry = f64::from(r.h) / 2.0;
-        let ex = (f64::from(cx) + rx * angle.cos()).round() as i32;
-        let ey = (f64::from(cy) - ry * angle.sin()).round() as i32;
-        if pct >= 100 {
-            Ellipse(dc, r.x, r.y, r.right(), r.bottom());
-        } else {
-            Arc(dc, r.x, r.y, r.right(), r.bottom(), ex, ey, cx, r.y);
+    unsafe {
+        let inset = stroke.max(1);
+        let r = slot.inset(inset, inset);
+        if r.w < 4 || r.h < 4 {
+            return;
         }
-        SelectObject(dc, prev);
-        DeleteObject(fg_pen);
+        let null_brush = GetStockObject(NULL_BRUSH);
+        let old_brush = SelectObject(dc, null_brush);
+        let track_pen = CreatePen(PS_SOLID, stroke, track);
+        let old_pen = SelectObject(dc, track_pen);
+        Ellipse(dc, r.x, r.y, r.right(), r.bottom());
+        SelectObject(dc, old_pen);
+        DeleteObject(track_pen);
+
+        if pct > 0 {
+            let fg_pen = CreatePen(PS_SOLID, stroke, fg);
+            let prev = SelectObject(dc, fg_pen);
+            let cx = r.x + r.w / 2;
+            let cy = r.y + r.h / 2;
+            let angle = std::f64::consts::FRAC_PI_2
+                - (f64::from(pct.min(100)) / 100.0) * std::f64::consts::TAU;
+            let rx = f64::from(r.w) / 2.0;
+            let ry = f64::from(r.h) / 2.0;
+            let ex = (f64::from(cx) + rx * angle.cos()).round() as i32;
+            let ey = (f64::from(cy) - ry * angle.sin()).round() as i32;
+            if pct >= 100 {
+                Ellipse(dc, r.x, r.y, r.right(), r.bottom());
+            } else {
+                Arc(dc, r.x, r.y, r.right(), r.bottom(), ex, ey, cx, r.y);
+            }
+            SelectObject(dc, prev);
+            DeleteObject(fg_pen);
+        }
+        SelectObject(dc, old_brush);
     }
-    SelectObject(dc, old_brush);
 }
 
 #[cfg(test)]

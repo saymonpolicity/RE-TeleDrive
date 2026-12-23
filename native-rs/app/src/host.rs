@@ -1115,12 +1115,8 @@ impl App {
         let source = ordinary_native_file(source).await?;
         let before = source.metadata().await?;
         let expected = before.len();
-        let ceiling = if self.telegram.is_some() { 2u64 } else { 4u64 } * 1024 * 1024 * 1024;
-        if self.live_requested && (expected == 0 || expected > ceiling) {
+        if self.live_requested && expected == 0 {
             return Err(LocalFolderImportError::RemoteFileLimit.into());
-        }
-        if expected > ceiling {
-            return Err("file exceeds upload limit".into());
         }
         // A complete snapshot is staged before sending or committing. No source
         // writes; a short or growing source leaves no visible catalog object.
@@ -1128,7 +1124,7 @@ impl App {
         storage::session_dir(&objects)?;
         let tmp = tempfile::NamedTempFile::new_in(&objects)?;
         let mut dst = tokio::fs::File::from_std(tmp.reopen()?);
-        let mut src = BufReader::with_capacity(256 * 1024, source.take(expected + 1));
+        let mut src = BufReader::with_capacity(256 * 1024, source.take(expected.saturating_add(1)));
         if tokio::io::copy_buf(&mut src, &mut dst).await? != expected {
             return Err("source size changed during upload".into());
         }
@@ -1144,7 +1140,10 @@ impl App {
         if self.live_requested {
             self.publish_upload(native_folder::UploadBatch {
                 records: vec![row],
-                payloads: vec![(id.clone(), tmp)],
+                payloads: vec![(
+                    id.clone(),
+                    native_folder::UploadSource::Staged(tmp.into_temp_path()),
+                )],
             })
             .await?;
         } else {
@@ -1201,15 +1200,23 @@ impl App {
         // Recovery captions retain each parent path if publication fails.
         self.loaded = false;
         let added = batch
-            .send(async |row, path| {
-                let mut caption = format!("teledrive_file:{}", json!({"folder":row.folder_path()}));
+            .send(async |row, path, part| {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let name = row.name();
+                let (document, mut caption) = if part.count == 1 {
+                    (name.to_owned(), format!("teledrive_file:{}", json!({"folder":row.folder_path()})))
+                } else {
+                    let tag = if part.index == 0 { "teledrive_file" } else { "teledrive_file_part" };
+                    (format!("{name}.part{:03}", part.index + 1), format!("{tag}:{}", json!({
+                        "folder":row.folder_path(),"name":name,"seg":part.index,"totalSegs":part.count})))
+                };
                 if caption.encode_utf16().count() > 1024 {
-                    caption = "teledrive_file:{\"folder\":\"/\"}".into();
+                    let tag = if part.index == 0 { "teledrive_file" } else { "teledrive_file_part" };
+                    caption = format!("{tag}:{}", json!({"folder":"/","name":name,"seg":part.index,"totalSegs":part.count}));
                 }
-                Ok(
-                    t.upload_file(channel, path, row.name(), row.mime(), &caption)
-                        .await?,
-                )
+                let mut f = tokio::fs::File::open(path).await?;
+                f.seek(std::io::SeekFrom::Start(part.offset)).await?;
+                Ok(t.upload_stream(channel, &mut f.take(part.size), part.size, &document, row.mime(), &caption).await?)
             })
             .await
             .map_err(|_| LocalFolderImportError::RemoteUnverified)?;

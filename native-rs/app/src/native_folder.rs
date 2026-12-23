@@ -8,14 +8,38 @@ use std::{
     io::SeekFrom,
     path::Path,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
-pub const LOCAL_FOLDER_MAX_ENTRIES: usize = 256;
-pub const LOCAL_FOLDER_MAX_DEPTH: usize = 24;
-pub const LOCAL_FOLDER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const LOCAL_FOLDER_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const LOCAL_FOLDER_MAX_ENTRIES: usize = 250_000;
+pub const LOCAL_FOLDER_MAX_DEPTH: usize = 128;
+// A physical Telegram document must fit every account tier. A logical file can span documents.
+pub(crate) const DOCUMENT_BYTES: u64 = 1900 * 1024 * 1024;
+const MAX_SEGMENTS: u64 = 65_536;
+pub const MAX_SELECTION_METADATA: usize = 64 * 1024 * 1024;
+
+pub struct SelectedSource {
+    seen: Metadata,
+    open: Box<dyn FnOnce() -> std::io::Result<File> + Send + Sync>,
+}
+impl SelectedSource {
+    pub fn new(
+        seen: Metadata,
+        open: impl FnOnce() -> std::io::Result<File> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            seen,
+            open: Box::new(open),
+        }
+    }
+    pub fn from_file(file: File) -> std::io::Result<Self> {
+        Ok(Self::new(file.metadata()?, move || Ok(file)))
+    }
+    pub fn open(self) -> std::io::Result<File> {
+        (self.open)()
+    }
+}
 const MAX_CATALOG_PATH_BYTES: usize = 8192;
 const COPY_BUFFER: usize = 256 * 1024;
 
@@ -32,7 +56,7 @@ pub enum LocalFolderEntry {
     },
     File {
         components: Vec<String>,
-        source: File,
+        source: SelectedSource,
         expected_len: u64,
     },
 }
@@ -68,7 +92,9 @@ impl std::fmt::Display for LocalFolderImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::RemoteUnverified => "check the channel and refresh before retrying",
-            Self::RemoteFileLimit => "Telegram documents must be nonempty and at most 2 GiB",
+            Self::RemoteFileLimit => {
+                "Telegram cannot upload an empty document or represent this many segments"
+            }
             Self::DestinationConflict => "the destination already contains this name or subtree",
             Self::PublicationUnverified => {
                 "folder catalog publication unverified; reopen the profile before retrying"
@@ -89,11 +115,10 @@ pub fn valid_local_folder_component(name: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\'))
 }
 
-struct Payload {
+pub(crate) struct Payload {
     id: String,
-    handle: File,
+    source: SelectedSource,
     expected: u64,
-    seen: Metadata,
 }
 
 pub(crate) struct Plan {
@@ -302,13 +327,9 @@ pub(crate) fn plan(
                 report.folders += 1;
             }
             LocalFolderEntry::File { expected_len, .. } => {
-                if *expected_len > LOCAL_FOLDER_MAX_FILE_BYTES {
-                    return Err("an imported file exceeds the per-file limit".into());
-                }
                 report.bytes = report
                     .bytes
                     .checked_add(*expected_len)
-                    .filter(|n| *n <= LOCAL_FOLDER_MAX_TOTAL_BYTES)
                     .ok_or("folder import exceeds its byte limit")?;
                 report.files += 1;
             }
@@ -364,14 +385,12 @@ pub(crate) fn plan(
             if existing_blob_ids.contains(id.as_str()) {
                 return Err("the folder import would reuse an existing object identity".into());
             }
-            let seen = handle.metadata()?;
-            observed_source(&seen, expected)?;
+            observed_source(&handle.seen, expected)?;
             let record = file_record(&parent, name, &id, expected, now);
             payloads.push(Payload {
                 id,
-                handle,
+                source: handle,
                 expected,
-                seen,
             });
             record
         } else {
@@ -414,13 +433,15 @@ fn ordinary_private_object_dir(path: &Path) -> Result<(), E> {
     }
     Ok(())
 }
-async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, NamedTempFile), E> {
+async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath), E> {
     let staged = NamedTempFile::new_in(dir).map_err(|_| "cannot stage a private folder payload")?;
-    let mut source = tokio::fs::File::from_std(payload.handle);
+    let SelectedSource { seen, open } = payload.source;
+    let mut source = tokio::fs::File::from_std(tokio::task::spawn_blocking(open).await??);
     let before = source.metadata().await?;
-    source_unchanged(&payload.seen, &before, payload.expected)?;
+    source_unchanged(&seen, &before, payload.expected)?;
     source.seek(SeekFrom::Start(0)).await?;
-    let mut reader = BufReader::with_capacity(COPY_BUFFER, source.take(payload.expected + 1));
+    let mut reader =
+        BufReader::with_capacity(COPY_BUFFER, source.take(payload.expected.saturating_add(1)));
     let mut destination = tokio::fs::File::from_std(
         staged
             .reopen()
@@ -434,13 +455,25 @@ async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, NamedTem
     source_unchanged(&before, &after, payload.expected)?;
     destination.flush().await?;
     destination.sync_all().await?;
-    Ok((payload.id, staged))
+    Ok((payload.id, staged.into_temp_path()))
 }
 /// Only newly generated rows travel with the staged bytes. The existing
 /// snapshot is never passed to the sender for modification.
 pub(crate) struct UploadBatch {
     pub records: Vec<cat::TeleFile>,
-    pub payloads: Vec<(String, NamedTempFile)>,
+    pub payloads: Vec<(String, UploadSource)>,
+}
+pub(crate) enum UploadSource {
+    Staged(TempPath),
+    Selected(Payload, std::sync::Arc<std::path::PathBuf>),
+}
+impl UploadSource {
+    async fn snapshot(self) -> Result<TempPath, E> {
+        match self {
+            Self::Staged(path) => Ok(path),
+            Self::Selected(payload, dir) => Ok(stage_payload(payload, &dir).await?.1),
+        }
+    }
 }
 
 impl UploadBatch {
@@ -454,7 +487,20 @@ impl UploadBatch {
                 }
                 row.0.remove("nativeBlob");
                 // Dry-run catalog packing with a worst-case message ID before sending.
+                let bytes = row.number("size");
+                let count = segment_count(bytes, DOCUMENT_BYTES)?;
                 row.set("messageId", i32::MAX);
+                if count > 1 {
+                    let placeholders: Vec<_> = (0..count)
+                        .map(|i| {
+                            serde_json::json!({
+                                "messageId": i32::MAX - i as i32,
+                                "size": (bytes - i * DOCUMENT_BYTES).min(DOCUMENT_BYTES),
+                            })
+                        })
+                        .collect();
+                    row.set("segments", placeholders);
+                }
             }
         }
         if payloads.next().is_some() {
@@ -464,23 +510,73 @@ impl UploadBatch {
     }
 
     pub(crate) async fn send(
-        mut self,
-        mut upload: impl AsyncFnMut(&cat::TeleFile, &Path) -> Result<i32, E>,
+        self,
+        upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part) -> Result<i32, E>,
     ) -> Result<Vec<cat::TeleFile>, E> {
+        self.send_with_size(DOCUMENT_BYTES, upload).await
+    }
+
+    async fn send_with_size(
+        mut self,
+        chunk: u64,
+        mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part) -> Result<i32, E>,
+    ) -> Result<Vec<cat::TeleFile>, E> {
+        let mut received = HashSet::new();
         for (row, (_, file)) in self
             .records
             .iter_mut()
             .filter(|r| !r.is_dir())
             .zip(self.payloads)
         {
-            let id = upload(row, file.path()).await?;
-            if id <= 0 {
-                return Err("unconfirmed Telegram message".into());
+            let bytes = row.number("size");
+            let count = segment_count(bytes, chunk)?;
+            let file = file.snapshot().await?;
+            let mut segments = Vec::new();
+            for index in 0..count {
+                let offset = index * chunk;
+                let size = (bytes - offset).min(chunk);
+                let id = upload(
+                    row,
+                    file.as_ref(),
+                    Part {
+                        index,
+                        count,
+                        offset,
+                        size,
+                    },
+                )
+                .await?;
+                if id <= 0 || !received.insert(id) {
+                    return Err("unconfirmed or duplicate Telegram message".into());
+                }
+                if index == 0 {
+                    row.set("messageId", id);
+                }
+                if count > 1 {
+                    segments.push(serde_json::json!({ "messageId": id, "size": size }));
+                }
             }
-            row.set("messageId", id);
+            if count > 1 {
+                row.set("segments", segments);
+            }
         }
         Ok(self.records)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Part {
+    pub index: u64,
+    pub count: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+fn segment_count(size: u64, chunk: u64) -> Result<u64, E> {
+    let n = size.div_ceil(chunk);
+    if !(1..=MAX_SEGMENTS).contains(&n) {
+        return Err(LocalFolderImportError::RemoteFileLimit.into());
+    }
+    Ok(n)
 }
 
 impl Plan {
@@ -491,7 +587,7 @@ impl Plan {
         if self
             .payloads
             .iter()
-            .any(|p| p.expected == 0 || p.expected > 2 * 1024 * 1024 * 1024)
+            .any(|p| segment_count(p.expected, DOCUMENT_BYTES).is_err())
         {
             return Err(LocalFolderImportError::RemoteFileLimit.into());
         }
@@ -499,10 +595,14 @@ impl Plan {
         ordinary_private_object_dir(profile)?;
         storage::session_dir(&dir)?;
         ordinary_private_object_dir(&dir)?;
-        let mut payloads = Vec::with_capacity(self.payloads.len());
-        for payload in self.payloads {
-            payloads.push(stage_payload(payload, &dir).await?);
-        }
+        // Snapshot one logical file at a time; publishing an index still waits for all
+        // acknowledged documents. A failed/cancelled transfer drops only our temporary file.
+        let dir = std::sync::Arc::new(dir);
+        let payloads = self
+            .payloads
+            .into_iter()
+            .map(|p| (p.id.clone(), UploadSource::Selected(p, dir.clone())))
+            .collect();
         Ok((
             UploadBatch {
                 records: self.records,
@@ -575,7 +675,7 @@ mod tests {
     fn file(path: &Path, names: &[&str], expected_len: u64) -> LocalFolderEntry {
         LocalFolderEntry::File {
             components: parts(names),
-            source: File::open(path).unwrap(),
+            source: SelectedSource::from_file(File::open(path).unwrap()).unwrap(),
             expected_len,
         }
     }
@@ -606,10 +706,9 @@ mod tests {
             .stage_remote(&profile)
             .await
             .unwrap();
-        fs::write(&src, b"modified").unwrap();
         batch.prepare(-100123).unwrap();
         let rows = batch
-            .send(async |row, path| {
+            .send(async |row, path, _part| {
                 assert_eq!(row.name(), "one.txt");
                 assert_eq!(row.folder_path(), "/Фото/nested");
                 assert_eq!(fs::read(path).unwrap(), b"selected");
@@ -627,6 +726,71 @@ mod tests {
                 .any(|r| r.is_dir() && r.full_path() == "/Фото/empty")
         );
         assert_eq!(rows.last().unwrap().number("messageId"), 42);
+        assert_eq!(fs::read_dir(profile.join("objects")).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_stages_one_file_at_a_time_and_reassembles_unequal_segments() {
+        use std::io::{Read, Seek};
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        storage::session_dir(&profile).unwrap();
+        let src = tmp.path().join("source");
+        fs::write(&src, b"abcdefgh").unwrap();
+        let selection = tree("Tree", vec![file(&src, &["a"], 8), file(&src, &["b"], 8)]);
+        let (mut batch, _) = plan(&[], None, selection, 1)
+            .unwrap()
+            .stage_remote(&profile)
+            .await
+            .unwrap();
+        batch.prepare(-100123).unwrap();
+        assert_eq!(fs::read_dir(profile.join("objects")).unwrap().count(), 0);
+        let mut reconstructed = Vec::new();
+        let mut next = 100;
+        let rows = batch
+            .send_with_size(3, async |_, path, part| {
+                assert_eq!(fs::read_dir(profile.join("objects"))?.count(), 1);
+                let mut f = File::open(path)?;
+                f.seek(SeekFrom::Start(part.offset))?;
+                f.take(part.size).read_to_end(&mut reconstructed)?;
+                next += 1;
+                Ok(next)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reconstructed, b"abcdefghabcdefgh");
+        let first = rows.iter().find(|r| r.name() == "a").unwrap();
+        assert_eq!(first.number("messageId"), 101);
+        assert_eq!(first.segments(), vec![(101, 3), (102, 3), (103, 2)]);
+        assert_eq!(fs::read_dir(profile.join("objects")).unwrap().count(), 0);
+        assert_eq!(segment_count(DOCUMENT_BYTES, DOCUMENT_BYTES).unwrap(), 1);
+        assert_eq!(
+            segment_count(DOCUMENT_BYTES + 1, DOCUMENT_BYTES).unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_queued_file_is_not_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        storage::session_dir(&profile).unwrap();
+        let src = tmp.path().join("source");
+        fs::write(&src, b"original").unwrap();
+        let selection = tree("Tree", vec![file(&src, &["a"], 8)]);
+        let (mut batch, _) = plan(&[], None, selection, 1)
+            .unwrap()
+            .stage_remote(&profile)
+            .await
+            .unwrap();
+        batch.prepare(-100123).unwrap();
+        fs::write(&src, b"replacement").unwrap();
+        assert!(
+            batch
+                .send(async |_, _, _| panic!("changed file was sent"))
+                .await
+                .is_err()
+        );
         assert_eq!(fs::read_dir(profile.join("objects")).unwrap().count(), 0);
     }
 
@@ -653,7 +817,7 @@ mod tests {
         batch.prepare(-100123).unwrap();
         let mut sent = 0;
         let result = batch
-            .send(async |_, _| {
+            .send(async |_, _, _| {
                 sent += 1;
                 Ok(if sent == 1 { 42 } else { 0 })
             })
@@ -688,7 +852,7 @@ mod tests {
                         file(&zero, &["空.txt"], 0),
                         LocalFolderEntry::File {
                             components: parts(&["資料", "уровень", "帰り.bin"]),
-                            source: held,
+                            source: SelectedSource::from_file(held).unwrap(),
                             expected_len: bytes.len() as u64,
                         },
                         directory(&["資料", "уровень"]),
@@ -837,13 +1001,13 @@ mod tests {
             tree("wrong-len", vec![file(&source, &["x"], 2)]),
             tree(
                 "file-cap",
-                vec![file(&source, &["x"], LOCAL_FOLDER_MAX_FILE_BYTES + 1)],
+                vec![file(&source, &["x"], 4 * 1024u64.pow(3) + 1)],
             ),
             tree(
                 "total-cap",
                 vec![
-                    file(&source, &["a"], LOCAL_FOLDER_MAX_FILE_BYTES),
-                    file(&source, &["b"], LOCAL_FOLDER_MAX_FILE_BYTES),
+                    file(&source, &["a"], 4 * 1024u64.pow(3)),
+                    file(&source, &["b"], 4 * 1024u64.pow(3)),
                     file(&source, &["c"], 1),
                 ],
             ),

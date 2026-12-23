@@ -30,7 +30,6 @@ const PROFILE_LOCK_GRACE: Duration = Duration::from_millis(1500);
 const PROFILE_LOCK_POLL: Duration = Duration::from_millis(80);
 const MAX_LOCAL_BATCH: usize = 1000;
 const MAX_LIVE_BATCH: usize = 100;
-const MAX_UPLOAD_BATCH: usize = 64;
 
 #[derive(Default)]
 struct Mailbox {
@@ -2199,8 +2198,8 @@ async fn io_action(
         }
         Action::Upload(paths) => {
             permits(m, "upload")?;
-            if paths.is_empty() || paths.len() > MAX_UPLOAD_BATCH {
-                return Err("Choose 1–64 files per upload".into());
+            if paths.is_empty() {
+                return Err("Choose at least one file to upload".into());
             }
             let folder = folder_id(session.files(), m.frame.path())?;
             let total = paths.len();
@@ -2212,8 +2211,8 @@ async fn io_action(
                 if let Err(err) = session.upload_path(path, folder.as_deref()).await {
                     let reason = match err.downcast_ref::<LocalFolderImportError>() {
                         Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                            "Telegram requires nonempty files up to 2 GiB each.",
-                            "Для Telegram нужны непустые файлы до 2 ГиБ каждый.",
+                            "Telegram requires nonempty files and at most 65,536 parts per file.",
+                            "Для Telegram файл должен быть непустым и содержать не более 65 536 частей.",
                         ),
                         Some(LocalFolderImportError::RemoteUnverified) => {
                             m.frame.catalog_loaded = false;
@@ -2258,16 +2257,58 @@ async fn io_action(
                 .into(),
             );
             use crate::folder_source::FolderSourceError;
-            let tree = match tokio::task::spawn_blocking(move || crate::folder_source::preflight(&source, &profile)).await {
+            let tree = match tokio::task::spawn_blocking(move || {
+                crate::folder_source::preflight(&source, &profile)
+            })
+            .await
+            {
                 Ok(Ok(tree)) => tree,
-                Ok(Err(FolderSourceError::Limit)) => return Err(l.text(
-                    "Folder limit: 256 entries, 24 levels, 4 GiB per file and 8 GiB total. Nothing was copied.",
-                    "Лимит: 256 файлов и папок, 24 уровня, 4 ГиБ на файл и 8 ГиБ всего. Ничего не скопировано.",
-                ).into()),
-                Ok(Err(FolderSourceError::ProtectedOverlap)) => return Err(l.text(
-                    "Choose a folder outside RE-TeleDrive's profile. Nothing was copied.",
-                    "Выберите папку вне профиля RE-TeleDrive. Ничего не скопировано.",
-                ).into()),
+                Ok(Err(FolderSourceError::Entries)) => {
+                    return Err(l
+                        .text(
+                            "More than 250,000 entries selected.",
+                            "Выбрано более 250 000 файлов и папок.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::Depth)) => {
+                    return Err(l
+                        .text(
+                            "Folder nesting exceeds 128 levels.",
+                            "Вложенность папок больше 128 уровней.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::PathLength)) => {
+                    return Err(l
+                        .text(
+                            "A catalog path exceeds 4,096 UTF-8 bytes.",
+                            "Путь в каталоге превышает 4096 байт UTF-8.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::Manifest)) => return Err(l
+                    .text(
+                        "Selection metadata exceeds its memory budget. Choose smaller subfolders.",
+                        "Список путей слишком велик для обработки. Выберите папки поменьше.",
+                    )
+                    .into()),
+                Ok(Err(FolderSourceError::SizeOverflow)) => {
+                    return Err(l
+                        .text(
+                            "The total byte count is too large to represent.",
+                            "Суммарный размер не помещается в счётчик байтов.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::ProtectedOverlap)) => {
+                    return Err(l
+                        .text(
+                            "Choose a folder outside RE-TeleDrive's profile. Nothing was copied.",
+                            "Выберите папку вне профиля RE-TeleDrive. Ничего не скопировано.",
+                        )
+                        .into());
+                }
                 _failure => {
                     #[cfg(test)]
                     match _failure {
@@ -2304,8 +2345,8 @@ async fn io_action(
                         )
                     }
                     Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                        "Telegram requires nonempty files up to 2 GiB each. Nothing was sent.",
-                        "Для Telegram нужны непустые файлы до 2 ГиБ каждый. Ничего не отправлено.",
+                        "Telegram requires nonempty files and at most 65,536 parts per file. Nothing was sent.",
+                        "Для Telegram файл должен быть непустым и содержать не более 65 536 частей. Ничего не отправлено.",
                     ),
                     Some(LocalFolderImportError::PublicationUnverified) => l.text(
                         "Could not confirm the catalog update. Reopen the Drive before retrying.",

@@ -5,9 +5,9 @@ mod native_download;
 #[path = "native_folder.rs"]
 pub(crate) mod native_folder;
 pub use native_folder::{
-    LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LOCAL_FOLDER_MAX_FILE_BYTES,
-    LOCAL_FOLDER_MAX_TOTAL_BYTES, LocalFolderEntry, LocalFolderImportError,
-    LocalFolderImportReport, LocalFolderTree, valid_local_folder_component,
+    LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LocalFolderEntry, LocalFolderImportError,
+    LocalFolderImportReport, LocalFolderTree, MAX_SELECTION_METADATA, SelectedSource,
+    valid_local_folder_component,
 };
 #[cfg(feature = "native-thumbnails")]
 #[path = "native_thumbnail.rs"]

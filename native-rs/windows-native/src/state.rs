@@ -481,6 +481,109 @@ pub enum TransferNotice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStatus {
+    Pending,
+    Active,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferItem {
+    pub id: u64,
+    pub direction: TransferDirection,
+    pub name: String,
+    pub size: u64,
+    pub progress_pct: u8,
+    pub status: TransferStatus,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferPanelState {
+    pub visible: bool,
+    pub generation: u64,
+    pub phase_note: String,
+    pub checking_done: usize,
+    pub checking_total: usize,
+    pub wait_secs: Option<u64>,
+    pub items: Vec<TransferItem>,
+}
+
+impl TransferPanelState {
+    pub fn active_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == TransferStatus::Active)
+            .count()
+    }
+
+    pub fn done_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == TransferStatus::Done)
+            .count()
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == TransferStatus::Error)
+            .count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn overall_percent(&self) -> u8 {
+        if self.items.is_empty() {
+            if self.checking_total > 0 {
+                return ((self.checking_done.min(self.checking_total) as u64 * 100)
+                    / self.checking_total as u64) as u8;
+            }
+            return 0;
+        }
+        let sum: u64 = self
+            .items
+            .iter()
+            .map(|i| match i.status {
+                TransferStatus::Done => 100u64,
+                _ => u64::from(i.progress_pct.min(100)),
+            })
+            .sum();
+        (sum / self.items.len() as u64).min(100) as u8
+    }
+
+    pub fn is_all_finished(&self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.items
+            .iter()
+            .all(|i| matches!(i.status, TransferStatus::Done | TransferStatus::Error))
+    }
+
+    pub fn clear_finished(&mut self) {
+        self.items
+            .retain(|i| matches!(i.status, TransferStatus::Active | TransferStatus::Pending));
+        if self.items.is_empty() {
+            self.visible = false;
+            self.phase_note.clear();
+            self.checking_done = 0;
+            self.checking_total = 0;
+            self.wait_secs = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyFeedback {
     Unreadable,
     NoConnection,
@@ -637,6 +740,7 @@ pub struct Snapshot {
     pub(crate) thumbnails: ThumbnailCatalog,
     pub desktop: DesktopPrefs,
     pub transfer_notice: Option<(u64, TransferNotice)>,
+    pub transfers: TransferPanelState,
     pub auth: Auth,
     pub login_issue: Option<LoginIssue>,
     pub login_attempt: u64,
@@ -853,6 +957,7 @@ pub enum Action {
     Delete(Vec<String>),
     Upload(Vec<PathBuf>),
     UploadFolder(PathBuf),
+    ClearTransfers,
     DownloadSelection {
         ids: Vec<String>,
         path: PathBuf,

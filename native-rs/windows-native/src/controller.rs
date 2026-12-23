@@ -30,6 +30,7 @@ const PROFILE_LOCK_GRACE: Duration = Duration::from_millis(1500);
 const PROFILE_LOCK_POLL: Duration = Duration::from_millis(80);
 const MAX_LOCAL_BATCH: usize = 1000;
 const MAX_LIVE_BATCH: usize = 100;
+const SYNC_CATALOG_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Mailbox {
@@ -601,6 +602,9 @@ impl Controller {
         }
         if worker_finished && mailbox_read {
             let panicked = self.worker.take().is_some_and(|w| w.join().is_err());
+            if panicked {
+                re_teledrive::diag::error("controller", |b| b.push_str("event=worker_panicked"));
+            }
             self.sender = None;
             self.snapshot.login_recovery = false;
             self.snapshot.file_info = None;
@@ -1118,6 +1122,11 @@ async fn run_actor(
 ) {
     let mut m = Model::new(mode);
     let language = startup_language();
+    re_teledrive::diag::info("controller", |b| {
+        use std::fmt::Write as _;
+        let kind = if mode.is_telegram() { "telegram" } else { "offline" };
+        let _ = write!(b, "event=actor_start mode={kind}");
+    });
     let (mut session, loaded_route) =
         match open_profile(&profile, mode, &mut stop, out, language).await {
             Some(Ok(opened)) => opened,
@@ -1173,6 +1182,7 @@ async fn run_actor(
                 _=stop.changed()=>break,
                 a=rx.recv()=>a,
                 result=backup.completed()=>{
+                    re_teledrive::diag::info("controller", |b| b.push_str("event=backup_finished"));
                     backup.finished(result,&mut session).await;
                     if backup.snapshot.view.as_ref().is_some_and(|v|v.mirror_channel.is_some()) {
                         storage_summary(&mut session,&mut m).await;
@@ -1186,6 +1196,7 @@ async fn run_actor(
                 },
                 _=wait_tick(backup_delay)=>{
                     if backup.tick() {
+                        re_teledrive::diag::info("controller", |b| b.push_str("event=backup_tick"));
                         m.frame.backup = backup.snapshot.clone();
                         publish(out, m.frame.clone(), false, 0);
                     }
@@ -1194,10 +1205,36 @@ async fn run_actor(
                 _=wait_for_sync(sync.next)=>{
                     let previous_catalog = m.frame.catalog_loaded;
                     m.frame.file_info = None;
+                    let sync_started = std::time::Instant::now();
+                    re_teledrive::diag::info("controller", |b| b.push_str("event=sync_start"));
                     let result = tokio::select! {
                         biased;
                         _=stop.changed()=>break,
-                        r=sync_catalog(&mut session, &mut m)=>r,
+                        r=tokio::time::timeout(SYNC_CATALOG_TIMEOUT, sync_catalog(&mut session, &mut m))=>match r {
+                            Ok(inner) => {
+                                match &inner {
+                                    Ok(()) => re_teledrive::diag::info("controller", |b| {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(b, "event=sync_done elapsed_ms={}", sync_started.elapsed().as_millis());
+                                    }),
+                                    Err(_) => re_teledrive::diag::warn("controller", |b| {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(b, "event=sync_err elapsed_ms={}", sync_started.elapsed().as_millis());
+                                    }),
+                                }
+                                inner
+                            }
+                            Err(_) => {
+                                re_teledrive::diag::warn("controller", |b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(b, "event=sync_timeout elapsed_ms={}", sync_started.elapsed().as_millis());
+                                });
+                                Err(m.frame.language.text(
+                                    "Catalog sync timed out. Retrying later.",
+                                    "Синхронизация каталога не ответила вовремя. Повторим позже.",
+                                ).into())
+                            }
+                        },
                     };
                     sync.ran(tokio::time::Instant::now(), result.is_ok());
                     if result.is_err() {
@@ -2242,6 +2279,67 @@ fn reveal_upload(m: &mut Model, status: &mut String) {
     }
 }
 
+fn format_folder_progress(
+    l: Language,
+    event: re_teledrive::native_session::FolderProgress,
+) -> String {
+    use re_teledrive::native_session::FolderProgress;
+    match event {
+        FolderProgress::Preparing => l
+            .text("Preparing folder upload…", "Подготавливаем загрузку папки…")
+            .into(),
+        FolderProgress::Checking { checked, total } => format!(
+            "{} {checked}/{total}…",
+            l.text("Checking existing files", "Проверяем существующие файлы")
+        ),
+        FolderProgress::File {
+            number,
+            total,
+            part,
+            parts,
+        } => format!(
+            "{} {number}/{total} · {} {part}/{parts}",
+            l.text("Uploading file", "Загрузка файла"),
+            l.text("part", "часть")
+        ),
+        FolderProgress::SavingCatalog { files } => format!(
+            "{} ({files})…",
+            l.text("Updating folder catalog", "Обновляем каталог папки")
+        ),
+        FolderProgress::WaitToIndex { seconds, files } => format!(
+            "{} {seconds} {}. {} {files}.",
+            l.text("Telegram wait:", "Пауза Telegram:"),
+            l.text("sec", "сек"),
+            l.text(
+                "Receipts saved; waiting to update the folder:",
+                "Квитанции сохранены; ждём обновления папки:"
+            )
+        ),
+        FolderProgress::WaitToResume {
+            number,
+            total,
+            seconds,
+        } => format!(
+            "{} {seconds} {} · {} {number}/{total}…",
+            l.text("Telegram wait:", "Пауза Telegram:"),
+            l.text("sec", "сек"),
+            l.text("resuming file", "продолжим с файла")
+        ),
+        FolderProgress::Retrying {
+            number,
+            total,
+            attempt,
+            max_attempts,
+            seconds,
+        } => format!(
+            "{} {number}/{total} ({attempt}/{max_attempts}) {} {seconds} {}…",
+            l.text("Retrying file", "Повтор файла"),
+            l.text("in", "через"),
+            l.text("sec", "сек")
+        ),
+    }
+}
+
 fn upload_error(m: &mut Model, err: &(dyn std::error::Error + 'static)) -> String {
     let l = m.frame.language;
     match err.downcast_ref::<LocalFolderImportError>() {
@@ -2488,6 +2586,11 @@ async fn io_action(
             }
         }
         Action::UploadFolder(source) => {
+            re_teledrive::diag::info("controller", |b| {
+                use std::fmt::Write as _;
+                let tg = m.frame.mode.is_telegram();
+                let _ = write!(b, "event=upload_folder_dispatch telegram={tg}");
+            });
             if !m.frame.can_upload_folder() {
                 return Err(l
                     .text(
@@ -2507,13 +2610,23 @@ async fn io_action(
                 .into(),
             );
             use crate::folder_source::FolderSourceError;
+            re_teledrive::diag::info("controller", |b| {
+                b.push_str("event=upload_folder_preflight_start");
+            });
             let tree = match tokio::task::spawn_blocking(move || {
                 crate::folder_source::preflight(&source, &profile)
             })
             .await
             {
-                Ok(Ok(tree)) => tree,
+                Ok(Ok(tree)) => {
+                    re_teledrive::diag::info("controller", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(b, "event=upload_folder_preflight_ok entries={}", tree.entries.len());
+                    });
+                    tree
+                }
                 Ok(Err(FolderSourceError::Entries)) => {
+                    re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_preflight_err kind=entries"));
                     return Err(l
                         .text(
                             "More than 250,000 entries selected.",
@@ -2560,6 +2673,7 @@ async fn io_action(
                         .into());
                 }
                 _failure => {
+                    re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_preflight_err kind=io"));
                     #[cfg(test)]
                     match _failure {
                         Ok(Err(error)) => eprintln!("synthetic folder source preflight: {error:?}"),
@@ -2576,51 +2690,7 @@ async fn io_action(
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
                 session
                     .upload_folder_events(tree, folder.as_deref(), |event| {
-                        use re_teledrive::native_session::FolderProgress;
-                        let message = match event {
-                            FolderProgress::File {
-                                number,
-                                total,
-                                part,
-                                parts,
-                            } => format!(
-                                "{} {number}/{total} · {} {part}/{parts}",
-                                l.text("Uploading file", "Загрузка файла"),
-                                l.text("part", "часть")
-                            ),
-                            FolderProgress::WaitToIndex { seconds, files } => format!(
-                                "{} {seconds} {}. {} {files}.",
-                                l.text("Telegram wait:", "Пауза Telegram:"),
-                                l.text("sec", "сек"),
-                                l.text(
-                                    "Receipts saved; waiting to update the folder:",
-                                    "Квитанции сохранены; ждём обновления папки:"
-                                )
-                            ),
-                            FolderProgress::WaitToResume {
-                                number,
-                                total,
-                                seconds,
-                            } => format!(
-                                "{} {seconds} {} · {} {number}/{total}…",
-                                l.text("Telegram wait:", "Пауза Telegram:"),
-                                l.text("sec", "сек"),
-                                l.text("resuming file", "продолжим с файла")
-                            ),
-                            FolderProgress::Retrying {
-                                number,
-                                total,
-                                attempt,
-                                max_attempts,
-                                seconds,
-                            } => format!(
-                                "{} {number}/{total} ({attempt}/{max_attempts}) {} {seconds} {}…",
-                                l.text("Retrying file", "Повтор файла"),
-                                l.text("in", "через"),
-                                l.text("sec", "сек")
-                            ),
-                        };
-                        progress(out, message);
+                        progress(out, format_folder_progress(l, event));
                     })
                     .await
             } else {
@@ -2628,10 +2698,19 @@ async fn io_action(
                 session.import_local_folder(tree, folder.as_deref()).await
             };
             let report = result.map_err(|err| {
+                re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_err"));
                 #[cfg(test)]
                 eprintln!("synthetic folder transaction error: {err:?}");
                 upload_error(m, err.as_ref())
             })?;
+            re_teledrive::diag::info("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=upload_folder_done files={} folders={} recovered={} duplicates={} conflicts={} unverified={}",
+                    report.files, report.folders, report.recovered, report.duplicates, report.conflicts, report.unverified
+                );
+            });
             let counts = UploadCounts {
                 uploaded: report.files.saturating_sub(report.recovered),
                 recovered: report.recovered,

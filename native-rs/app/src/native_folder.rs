@@ -779,11 +779,19 @@ pub(crate) struct CheckpointDelivery {
 }
 
 pub enum FolderProgress {
+    Preparing,
+    Checking {
+        checked: usize,
+        total: usize,
+    },
     File {
         number: usize,
         total: usize,
         part: u64,
         parts: u64,
+    },
+    SavingCatalog {
+        files: usize,
     },
     WaitToIndex {
         seconds: u64,

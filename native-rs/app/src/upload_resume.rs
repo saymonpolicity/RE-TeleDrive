@@ -156,6 +156,23 @@ trait Documents: Sync {
         caption: &str,
     ) -> Result<OrdinaryDocumentId, UploadAttemptError>;
 }
+const OPEN_HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const VERIFY_DOC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn diag_error_code(err: &E) -> &'static str {
+    if let Some(tg) = err.downcast_ref::<re_teledrive_telegram::Error>() {
+        return tg.upload_diagnostic().unwrap_or("telegram_error");
+    }
+    if err.downcast_ref::<LocalFolderImportError>().is_some() {
+        return "folder_import_error";
+    }
+    "other"
+}
+
+fn timed_out_error() -> re_teledrive_telegram::Error {
+    re_teledrive_telegram::Error::Io(io::Error::from(io::ErrorKind::TimedOut))
+}
+
 struct OwnedDocuments<'a> {
     t: &'a Telegram,
     c: &'a StorageChannel,
@@ -169,18 +186,23 @@ impl Documents for OwnedDocuments<'_> {
         size: u64,
         caption: Option<&str>,
     ) -> Result<OrdinaryDocumentId, E> {
-        Ok(match caption {
-            Some(caption) => {
-                self.t
-                    .verify_with_caption(self.c, account, id, Some(name), size, caption)
-                    .await?
-            }
-            None => {
-                self.t
-                    .verify_owned_document(self.c, account, id, Some(name), size)
-                    .await?
-            }
-        })
+        let work = async {
+            Ok::<_, E>(match caption {
+                Some(caption) => {
+                    self.t
+                        .verify_with_caption(self.c, account, id, Some(name), size, caption)
+                        .await?
+                }
+                None => {
+                    self.t
+                        .verify_owned_document(self.c, account, id, Some(name), size)
+                        .await?
+                }
+            })
+        };
+        tokio::time::timeout(VERIFY_DOC_TIMEOUT, work)
+            .await
+            .map_err(|_| -> E { timed_out_error().into() })?
     }
     async fn compare(
         &self,
@@ -191,18 +213,26 @@ impl Documents for OwnedDocuments<'_> {
         caption: Option<&str>,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E> {
-        Ok(match caption {
-            Some(caption) => {
-                self.t
-                    .compare_with_caption(self.c, account, id, Some(name), size, caption, out)
-                    .await?
-            }
-            None => {
-                self.t
-                    .download_for_comparison(self.c, account, id, Some(name), size, out)
-                    .await?
-            }
-        })
+        let limit = std::time::Duration::from_secs(
+            120u64.saturating_add((size / (128 * 1024)).min(1680)),
+        );
+        let work = async {
+            Ok::<_, E>(match caption {
+                Some(caption) => {
+                    self.t
+                        .compare_with_caption(self.c, account, id, Some(name), size, caption, out)
+                        .await?
+                }
+                None => {
+                    self.t
+                        .download_for_comparison(self.c, account, id, Some(name), size, out)
+                        .await?
+                }
+            })
+        };
+        tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| -> E { timed_out_error().into() })?
     }
     async fn send(
         &self,
@@ -320,13 +350,16 @@ impl ContextState {
             return Err("account changed".into());
         }
         let mut all = Vec::new();
-        let history = crate::commit::Backend { tg: t, channel: c }
-            .history(|m| {
+        let history = tokio::time::timeout(
+            OPEN_HISTORY_TIMEOUT,
+            crate::commit::Backend { tg: t, channel: c }.history(|m| {
                 if let Some(row) = candidate(m) {
                     all.push(row);
                 }
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| -> E { timed_out_error().into() })??;
         if !cat::same_snapshot(&cat::current_write_snapshot(&history)?, &a.snapshot) {
             return Err("catalog changed, refresh before retrying".into());
         }
@@ -494,15 +527,34 @@ impl ContextState {
                 Err(DeliverFailure::FloodWait(seconds)) => {
                     if seconds <= MAX_AUTO_WAIT_SECS && flood_attempts < MAX_FLOOD_RETRIES {
                         flood_attempts += 1;
+                        crate::diag::warn("upload", |b| {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                b,
+                                "event=flood_wait seconds={seconds} attempt={flood_attempts} max={MAX_FLOOD_RETRIES}"
+                            );
+                        });
                         on_pause(RetryPause::FloodWait { seconds }).await;
                         continue;
                     }
+                    crate::diag::warn("upload", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(b, "event=flood_wait_stop seconds={seconds}");
+                    });
                     return Err(LocalFolderImportError::Wait { seconds }.into());
                 }
                 Err(DeliverFailure::TransientNotSent(err)) => {
+                    let code = diag_error_code(&err);
                     if transient_attempts < MAX_TRANSIENT_RETRIES {
                         let seconds = TRANSIENT_BACKOFF_SECS[transient_attempts];
                         transient_attempts += 1;
+                        crate::diag::warn("upload", |b| {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                b,
+                                "event=transient_retry attempt={transient_attempts} max={MAX_TRANSIENT_RETRIES} wait_s={seconds} diag={code}"
+                            );
+                        });
                         on_pause(RetryPause::Transient {
                             attempt: transient_attempts,
                             max_attempts: MAX_TRANSIENT_RETRIES,
@@ -511,9 +563,20 @@ impl ContextState {
                         .await;
                         continue;
                     }
+                    crate::diag::warn("upload", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(b, "event=transient_stop diag={code}");
+                    });
                     return Err(err);
                 }
-                Err(DeliverFailure::Fatal(err)) => return Err(err),
+                Err(DeliverFailure::Fatal(err)) => {
+                    let code = diag_error_code(&err);
+                    crate::diag::warn("upload", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(b, "event=deliver_stop diag={code}");
+                    });
+                    return Err(err);
+                }
             }
         }
     }
@@ -765,8 +828,20 @@ impl App {
         const COOLDOWN_MARGIN: std::time::Duration = std::time::Duration::from_millis(300);
         let checks = std::mem::take(&mut plan.checks);
         let total = checks.len();
+        let started = std::time::Instant::now();
+        let live = self.live_requested;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=verify_start total={total} live={live}");
+        });
         for (index, candidate) in checks.into_iter().enumerate() {
             let number = index + 1;
+            if number == 1 || number % 10 == 0 || number == total {
+                progress(native_folder::FolderProgress::Checking {
+                    checked: number,
+                    total,
+                });
+            }
             let row = candidate.row.clone();
             let actual = if self.live_requested {
                 match candidate.local_hash().await {
@@ -794,6 +869,13 @@ impl App {
                                         && flood_attempts < MAX_FLOOD_RETRIES
                                     {
                                         flood_attempts += 1;
+                                        crate::diag::warn("upload", |b| {
+                                            use std::fmt::Write as _;
+                                            let _ = write!(
+                                                b,
+                                                "event=verify_flood_wait checked={number} total={total} seconds={seconds} attempt={flood_attempts}"
+                                            );
+                                        });
                                         progress(native_folder::FolderProgress::WaitToResume {
                                             number,
                                             total,
@@ -811,6 +893,14 @@ impl App {
                                     {
                                         let seconds = TRANSIENT_BACKOFF_SECS[transient_attempts];
                                         transient_attempts += 1;
+                                        let code = diag_error_code(&e);
+                                        crate::diag::warn("upload", |b| {
+                                            use std::fmt::Write as _;
+                                            let _ = write!(
+                                                b,
+                                                "event=verify_retry checked={number} total={total} attempt={transient_attempts} wait_s={seconds} diag={code}"
+                                            );
+                                        });
                                         progress(native_folder::FolderProgress::Retrying {
                                             number,
                                             total,
@@ -847,12 +937,52 @@ impl App {
                 Ok(false) => plan.report.conflicts += 1,
                 Err(e) => {
                     if let Some(w) = known_wait(&e) {
+                        crate::diag::warn("upload", |b| {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                b,
+                                "event=verify_wait_stop checked={number} total={total} elapsed_ms={}",
+                                started.elapsed().as_millis()
+                            );
+                        });
                         return Err(w.into());
                     }
+                    let code = diag_error_code(&e);
+                    crate::diag::warn("upload", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            b,
+                            "event=verify_unverified checked={number} total={total} diag={code}"
+                        );
+                    });
                     plan.report.unverified += 1;
                 }
             }
+            if number % 25 == 0 || number == total {
+                crate::diag::info("upload", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        b,
+                        "event=verify_progress checked={number} total={total} duplicates={} conflicts={} unverified={} elapsed_ms={}",
+                        plan.report.duplicates,
+                        plan.report.conflicts,
+                        plan.report.unverified,
+                        started.elapsed().as_millis()
+                    );
+                });
+            }
         }
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=verify_done total={total} duplicates={} conflicts={} unverified={} elapsed_ms={}",
+                plan.report.duplicates,
+                plan.report.conflicts,
+                plan.report.unverified,
+                started.elapsed().as_millis()
+            );
+        });
         Ok(())
     }
 }

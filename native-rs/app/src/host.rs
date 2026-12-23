@@ -1191,6 +1191,33 @@ impl App {
                 || self.snapshot.iter().all(|r| r.chunk.e2ee.is_none()))
     }
 
+    fn upload_error_code(err: &E) -> &'static str {
+        if let Some(tg) = err.downcast_ref::<re_teledrive_telegram::Error>() {
+            return tg.upload_diagnostic().unwrap_or("telegram_error");
+        }
+        if let Some(commit) = err.downcast_ref::<cat::CommitError>() {
+            return match commit {
+                cat::CommitError::Transport(_) => "commit_transport",
+                cat::CommitError::Conflict => "commit_conflict",
+                cat::CommitError::PublicationUnknown { .. } => "commit_unknown",
+                cat::CommitError::Superseded { .. } => "commit_superseded",
+                _ => "commit_other",
+            };
+        }
+        if let Some(folder) = err.downcast_ref::<LocalFolderImportError>() {
+            return match folder {
+                LocalFolderImportError::Wait { .. } => "folder_wait",
+                LocalFolderImportError::TransferNotSent => "folder_not_sent",
+                LocalFolderImportError::Partial { .. } => "folder_partial",
+                LocalFolderImportError::PendingIndex { .. } => "folder_pending_index",
+                LocalFolderImportError::PublicationUnverified => "folder_pub_unverified",
+                LocalFolderImportError::RemoteUnverified => "folder_remote_unverified",
+                _ => "folder_other",
+            };
+        }
+        "other"
+    }
+
     pub(crate) async fn native_upload_folder(
         &mut self,
         tree: LocalFolderTree,
@@ -1200,28 +1227,150 @@ impl App {
         if !self.can_native_upload() || !self.native_write_allows("create_folder") {
             return Err("remote folder upload unavailable".into());
         }
-        self.reload(true).await?;
+        let upload_started = std::time::Instant::now();
+        let entry_count = tree.entries.len();
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=upload_start entries={entry_count}");
+        });
+        progress(native_folder::FolderProgress::Preparing);
+        let t_reload = std::time::Instant::now();
+        if let Err(err) = self.reload(true).await {
+            let code = Self::upload_error_code(&err);
+            crate::diag::warn("upload", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=reload_err diag={code} elapsed_ms={}",
+                    t_reload.elapsed().as_millis()
+                );
+            });
+            return Err(err);
+        }
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=reload_done elapsed_ms={}",
+                t_reload.elapsed().as_millis()
+            );
+        });
         if !self.can_native_upload() {
             return Err("writable catalog must be verified".into());
         }
         let channel = self.channel.as_ref().ok_or("no channel")?.id.to_string();
         let mut plan = native_folder::resume_plan(&self.files, folder_id, tree, now(), &channel)?;
-        let mut scope = upload_resume::ContextState::open(self).await?;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=resume_plan files={} folders={} checks={} reused_folders={} conflicts={} unverified={}",
+                plan.report.files,
+                plan.report.folders,
+                plan.checks.len(),
+                plan.report.reused_folders,
+                plan.report.conflicts,
+                plan.report.unverified
+            );
+        });
+        let t_scope = std::time::Instant::now();
+        let mut scope = match upload_resume::ContextState::open(self).await {
+            Ok(s) => s,
+            Err(err) => {
+                let code = Self::upload_error_code(&err);
+                crate::diag::warn("upload", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        b,
+                        "event=scope_open_err diag={code} elapsed_ms={}",
+                        t_scope.elapsed().as_millis()
+                    );
+                });
+                return Err(err);
+            }
+        };
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=scope_open_done elapsed_ms={}",
+                t_scope.elapsed().as_millis()
+            );
+        });
         self.verify_duplicate_candidates_with_progress(&mut plan, Some(&scope), &mut progress)
             .await?;
+        let t_recheck = std::time::Instant::now();
         self.recheck_upload_catalog_with_progress(&mut progress, 0, plan.report.files)
             .await?;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=recheck_done elapsed_ms={}",
+                t_recheck.elapsed().as_millis()
+            );
+        });
         if plan.is_empty() {
+            crate::diag::info("upload", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=upload_done nothing_new=true duplicates={} conflicts={} unverified={} elapsed_ms={}",
+                    plan.report.duplicates,
+                    plan.report.conflicts,
+                    plan.report.unverified,
+                    upload_started.elapsed().as_millis()
+                );
+            });
             return Ok(plan.report);
         }
+        let t_stage = std::time::Instant::now();
         let (batch, mut report) = plan.stage_remote(&self.profile).await?;
-        let result = self.publish_upload(batch, &mut scope, &mut progress).await?;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=stage_remote_done files={} elapsed_ms={}",
+                batch.file_count(),
+                t_stage.elapsed().as_millis()
+            );
+        });
+        let result = match self.publish_upload(batch, &mut scope, &mut progress).await {
+            Ok(r) => r,
+            Err(err) => {
+                let code = Self::upload_error_code(&err);
+                crate::diag::warn("upload", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        b,
+                        "event=upload_err diag={code} elapsed_ms={}",
+                        upload_started.elapsed().as_millis()
+                    );
+                });
+                return Err(err);
+            }
+        };
         report.files = result.files;
         report.folders = result.folders;
         report.bytes = result.bytes;
         report.recovered = result.recovered;
         report.conflicts += result.conflicts;
         report.unverified += result.unverified;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(
+                b,
+                "event=upload_done files={} folders={} recovered={} duplicates={} conflicts={} unverified={} bytes={} elapsed_ms={}",
+                report.files,
+                report.folders,
+                report.recovered,
+                report.duplicates,
+                report.conflicts,
+                report.unverified,
+                report.bytes,
+                upload_started.elapsed().as_millis()
+            );
+        });
         Ok(report)
     }
     async fn recheck_upload_catalog(&mut self) -> Result<(), E> {
@@ -1431,13 +1580,26 @@ impl App {
         let id = self.channel.as_ref().ok_or("no channel")?.id;
         batch.prepare(id)?;
         let total = batch.file_count();
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=publish_start total={total}");
+        });
         self.check_upload_capacity_resilient(&batch, scope, &mut progress, 0, total)
             .await?;
         let mut completed = LocalFolderImportReport::default();
         let mut attempted = 0usize;
         let mut completed_attempts = 0usize;
+        let mut checkpoint_index = 0usize;
         for checkpoint in batch.checkpoints()? {
+            checkpoint_index += 1;
             let current_at = attempted.saturating_add(1).min(total);
+            crate::diag::info("upload", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=checkpoint_start index={checkpoint_index} at={current_at} total={total}"
+                );
+            });
             let result: Result<LocalFolderImportReport, E> = async {
                 self.recheck_upload_catalog_with_progress(&mut progress, current_at, total)
                     .await?;
@@ -1475,10 +1637,18 @@ impl App {
                                 parts: part.count,
                             });
                             let before_part_recovered = scope.recovered();
+                            let part_started = std::time::Instant::now();
                             let sent = scope
                                 .deliver_resilient(t, c, row, path, part, digest, async |pause| {
                                     let event = match pause {
                                         upload_resume::RetryPause::FloodWait { seconds } => {
+                                            crate::diag::warn("upload", |b| {
+                                                use std::fmt::Write as _;
+                                                let _ = write!(
+                                                    b,
+                                                    "event=pause_wait file={current_file} total={total} seconds={seconds}"
+                                                );
+                                            });
                                             native_folder::FolderProgress::WaitToResume {
                                                 number: current_file,
                                                 total,
@@ -1489,13 +1659,22 @@ impl App {
                                             attempt,
                                             max_attempts,
                                             seconds,
-                                        } => native_folder::FolderProgress::Retrying {
-                                            number: current_file,
-                                            total,
-                                            attempt,
-                                            max_attempts,
-                                            seconds,
-                                        },
+                                        } => {
+                                            crate::diag::warn("upload", |b| {
+                                                use std::fmt::Write as _;
+                                                let _ = write!(
+                                                    b,
+                                                    "event=pause_retry file={current_file} total={total} attempt={attempt} max={max_attempts} seconds={seconds}"
+                                                );
+                                            });
+                                            native_folder::FolderProgress::Retrying {
+                                                number: current_file,
+                                                total,
+                                                attempt,
+                                                max_attempts,
+                                                seconds,
+                                            }
+                                        }
                                     };
                                     progress(event);
                                     let wait = match pause {
@@ -1509,7 +1688,25 @@ impl App {
                                     tokio::time::sleep(wait).await;
                                 })
                                 .await?;
-                            if sent.is_some() && scope.recovered() == before_part_recovered {
+                            let outcome = if sent.is_none() {
+                                "skipped"
+                            } else if scope.recovered() != before_part_recovered {
+                                "recovered"
+                            } else {
+                                "sent"
+                            };
+                            crate::diag::info("upload", |b| {
+                                use std::fmt::Write as _;
+                                let _ = write!(
+                                    b,
+                                    "event=part_done file={current_file} total={total} part={} parts={} bytes={} outcome={outcome} elapsed_ms={}",
+                                    part.index + 1,
+                                    part.count,
+                                    row.number("size"),
+                                    part_started.elapsed().as_millis()
+                                );
+                            });
+                            if outcome == "sent" {
                                 tokio::time::sleep(UPLOAD_PACING).await;
                             }
                             Ok(sent)
@@ -1564,17 +1761,44 @@ impl App {
                                 let mut next = self.files.clone();
                                 next.extend_from_slice(rows);
                                 let file_rows = rows.iter().filter(|r| !r.is_dir()).count();
+                                emit(native_folder::FolderProgress::SavingCatalog {
+                                    files: file_rows,
+                                });
+                                let save_started = std::time::Instant::now();
+                                crate::diag::info("upload", |b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(b, "event=catalog_save_start files={file_rows}");
+                                });
                                 let mut flood_attempts = 0usize;
                                 let mut transient_attempts = 0usize;
                                 let saved_snapshot = loop {
                                     self.loaded = false; // only an attempted index write makes our head unknown
                                     match crate::commit::save(&t, &c, &self.snapshot, &next).await {
-                                        Ok(snapshot) => break snapshot,
+                                        Ok(snapshot) => {
+                                            crate::diag::info("upload", |b| {
+                                                use std::fmt::Write as _;
+                                                let _ = write!(
+                                                    b,
+                                                    "event=catalog_save_done files={file_rows} elapsed_ms={}",
+                                                    save_started.elapsed().as_millis()
+                                                );
+                                            });
+                                            break snapshot;
+                                        }
                                         Err(err) => {
                                             let pre_anchor_transport = matches!(
                                                 err.downcast_ref::<cat::CommitError>(),
                                                 Some(cat::CommitError::Transport(_))
                                             );
+                                            let code = Self::upload_error_code(&err);
+                                            crate::diag::warn("upload", |b| {
+                                                use std::fmt::Write as _;
+                                                let _ = write!(
+                                                    b,
+                                                    "event=catalog_save_err files={file_rows} diag={code} retryable={pre_anchor_transport} elapsed_ms={}",
+                                                    save_started.elapsed().as_millis()
+                                                );
+                                            });
                                             if !pre_anchor_transport {
                                                 return Err(err);
                                             }

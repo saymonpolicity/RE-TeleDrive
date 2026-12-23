@@ -4,7 +4,7 @@ One orchestrator and five parallel contributors worked on mutually exclusive **f
 
 | Contributor | Exclusive files |
 | --- | --- |
-| Orchestrator | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `README.md`, `START-RU.md`, `PARITY.md`, `VALIDATION.md`, `OWNERSHIP.md`, `app/Cargo.toml`, `app/src/{main,host,storage,remote,commit,blobs,media}.rs`, `tests/native_e2e.py`, top-level README notice and native CI workflow |
+| Orchestrator | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `README.md`, `PARITY.md`, `VALIDATION.md`, `OWNERSHIP.md`, `app/Cargo.toml`, `app/src/{main,host,storage,remote,commit,blobs,media}.rs`, `tests/native_e2e.py`, top-level README notice and native CI workflow |
 | Catalog / desktop wrapper | `catalog/{Cargo.toml,NOTES.md}`, `catalog/src/{lib,model,wire,drive,commit}.rs`, `catalog/tests/compat.rs`; `desktop/{Cargo.toml,Cargo.lock,build.rs,tauri.conf.json,NOTES.md}`, `desktop/src/main.rs`, `desktop/tests/launch.rs` |
 | Telegram | `telegram/{Cargo.toml,NOTES.md}`, `telegram/src/{lib,session,channel,files}.rs`, `telegram/tests/contracts.rs`, `app/src/qr.rs` |
 | Transfer / vault | `transfer/{Cargo.toml,NOTES.md}`, `transfer/src/{lib,pipeline,checkpoint,stream,async_stream,tde1}.rs`, `transfer/tests/{transfer,tde1}.rs`, `transfer/examples/{benchmark.rs,benchmark-upstream.mjs,vault_file.rs}` |

@@ -30,7 +30,6 @@ const PROFILE_LOCK_GRACE: Duration = Duration::from_millis(1500);
 const PROFILE_LOCK_POLL: Duration = Duration::from_millis(80);
 const MAX_LOCAL_BATCH: usize = 1000;
 const MAX_LIVE_BATCH: usize = 100;
-const MAX_UPLOAD_BATCH: usize = 64;
 
 #[derive(Default)]
 struct Mailbox {
@@ -2199,11 +2198,13 @@ async fn io_action(
         }
         Action::Upload(paths) => {
             permits(m, "upload")?;
-            if paths.is_empty() || paths.len() > MAX_UPLOAD_BATCH {
-                return Err("Choose 1–64 files per upload".into());
+            if paths.is_empty() {
+                return Err("Choose at least one file to upload".into());
             }
             let folder = folder_id(session.files(), m.frame.path())?;
             let total = paths.len();
+            let mut uploaded = 0;
+            let mut skipped = 0;
             for (i, path) in paths.iter().enumerate() {
                 progress(
                     out,
@@ -2211,32 +2212,34 @@ async fn io_action(
                 );
                 if let Err(err) = session.upload_path(path, folder.as_deref()).await {
                     let reason = match err.downcast_ref::<LocalFolderImportError>() {
-                        Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                            "Telegram requires nonempty files up to 2 GiB each.",
-                            "Для Telegram нужны непустые файлы до 2 ГиБ каждый.",
-                        ),
+                        Some(LocalFolderImportError::RemoteEmptyFile) => { skipped += 1; continue; }
+                        Some(LocalFolderImportError::CatalogCapacity) => l.text("Not enough room in the channel history this client can verify.", "Загрузка превысит доступный для проверки размер истории канала."),
+                        Some(LocalFolderImportError::RemoteFileLimit) => l.text("This file exceeds this client's 65,536-segment limit.", "Для этого файла требуется больше 65 536 частей, чем поддерживает приложение."),
                         Some(LocalFolderImportError::RemoteUnverified) => {
                             m.frame.catalog_loaded = false;
-                            l.text(
-                                "Check the channel and refresh before retrying.",
-                                "Проверьте канал и обновите диск перед повтором.",
-                            )
+                            l.text("Check the channel and refresh before retrying.", "Проверьте канал и обновите диск перед повтором.")
                         }
-                        _ => l.text(
-                            "The next upload could not be confirmed.",
-                            "Следующую загрузку не удалось подтвердить.",
-                        ),
+                        _ => l.text("The next upload could not be confirmed.", "Следующую загрузку не удалось подтвердить."),
                     };
                     return Err(format!(
-                        "{} {i}/{total}. {reason}",
-                        l.text("Uploaded", "Загружено")
+                        "{} {uploaded}/{total}. {} {skipped}. {reason}",
+                        l.text("Uploaded", "Загружено"),
+                        l.text("Empty files skipped:", "Пропущено пустых:")
                     ));
                 }
+                uploaded += 1;
             }
-            Ok(format!(
-                "{} {total}",
+            let mut summary = format!(
+                "{} {uploaded}",
                 l.text("Files uploaded:", "Файлов загружено:")
-            ))
+            );
+            if skipped != 0 {
+                summary.push_str(&format!(
+                    ". {} {skipped}",
+                    l.text("Empty files skipped:", "Пропущено пустых:")
+                ));
+            }
+            Ok(summary)
         }
         Action::UploadFolder(source) => {
             if !m.frame.can_upload_folder() {
@@ -2258,16 +2261,58 @@ async fn io_action(
                 .into(),
             );
             use crate::folder_source::FolderSourceError;
-            let tree = match tokio::task::spawn_blocking(move || crate::folder_source::preflight(&source, &profile)).await {
+            let tree = match tokio::task::spawn_blocking(move || {
+                crate::folder_source::preflight(&source, &profile)
+            })
+            .await
+            {
                 Ok(Ok(tree)) => tree,
-                Ok(Err(FolderSourceError::Limit)) => return Err(l.text(
-                    "Folder limit: 256 entries, 24 levels, 4 GiB per file and 8 GiB total. Nothing was copied.",
-                    "Лимит: 256 файлов и папок, 24 уровня, 4 ГиБ на файл и 8 ГиБ всего. Ничего не скопировано.",
-                ).into()),
-                Ok(Err(FolderSourceError::ProtectedOverlap)) => return Err(l.text(
-                    "Choose a folder outside RE-TeleDrive's profile. Nothing was copied.",
-                    "Выберите папку вне профиля RE-TeleDrive. Ничего не скопировано.",
-                ).into()),
+                Ok(Err(FolderSourceError::Entries)) => {
+                    return Err(l
+                        .text(
+                            "More than 250,000 entries selected.",
+                            "Выбрано более 250 000 файлов и папок.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::Depth)) => {
+                    return Err(l
+                        .text(
+                            "Folder nesting exceeds 128 levels.",
+                            "Вложенность папок больше 128 уровней.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::PathLength)) => {
+                    return Err(l
+                        .text(
+                            "A catalog path exceeds 4,096 UTF-8 bytes.",
+                            "Путь в каталоге превышает 4096 байт UTF-8.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::Manifest)) => return Err(l
+                    .text(
+                        "Selection metadata exceeds its memory budget. Choose smaller subfolders.",
+                        "Список путей слишком велик для обработки. Выберите папки поменьше.",
+                    )
+                    .into()),
+                Ok(Err(FolderSourceError::SizeOverflow)) => {
+                    return Err(l
+                        .text(
+                            "The total byte count is too large to represent.",
+                            "Суммарный размер не помещается в счётчик байтов.",
+                        )
+                        .into());
+                }
+                Ok(Err(FolderSourceError::ProtectedOverlap)) => {
+                    return Err(l
+                        .text(
+                            "Choose a folder outside RE-TeleDrive's profile. Nothing was copied.",
+                            "Выберите папку вне профиля RE-TeleDrive. Ничего не скопировано.",
+                        )
+                        .into());
+                }
                 _failure => {
                     #[cfg(test)]
                     match _failure {
@@ -2283,7 +2328,22 @@ async fn io_action(
             };
             let result = if m.frame.mode.is_telegram() {
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
-                session.upload_folder(tree, folder.as_deref()).await
+                session
+                    .upload_folder_with_progress(
+                        tree,
+                        folder.as_deref(),
+                        |file, total, part, parts| {
+                            progress(
+                                out,
+                                format!(
+                                    "{} {file}/{total} · {} {part}/{parts}",
+                                    l.text("Uploading file", "Загрузка файла"),
+                                    l.text("part", "часть")
+                                ),
+                            );
+                        },
+                    )
+                    .await
             } else {
                 progress(out, l.text("Copying the folder…", "Копируем папку…").into());
                 session.import_local_folder(tree, folder.as_deref()).await
@@ -2303,9 +2363,17 @@ async fn io_action(
                             "Часть документов уже может быть в Telegram. Проверьте канал и обновите диск перед повтором.",
                         )
                     }
-                    Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                        "Telegram requires nonempty files up to 2 GiB each. Nothing was sent.",
-                        "Для Telegram нужны непустые файлы до 2 ГиБ каждый. Ничего не отправлено.",
+                    Some(LocalFolderImportError::LocalCatalogCapacity) => l.text(
+                        "The local catalog would exceed 128 MiB. Nothing was copied.",
+                        "Локальный каталог превысит 128 МиБ. Ничего не скопировано.",
+                    ),
+                    Some(LocalFolderImportError::CatalogCapacity) => l.text(
+                    "Not enough room in the channel history that this client can verify.",
+                    "Загрузка превысит доступный для проверки размер истории канала.",
+                ),
+                Some(LocalFolderImportError::RemoteFileLimit) => l.text(
+                        "This file exceeds this client’s 65,536-segment limit. Nothing was sent.",
+                        "Для файла требуется больше 65 536 частей, чем поддерживает приложение. Ничего не отправлено.",
                     ),
                     Some(LocalFolderImportError::PublicationUnverified) => l.text(
                         "Could not confirm the catalog update. Reopen the Drive before retrying.",
@@ -2317,10 +2385,18 @@ async fn io_action(
                     ),
                 }.to_owned()
             })?;
-            Ok(match l {
+            let mut summary = match l {
                 Language::Russian => format!("Папок: {}, файлов: {}", report.folders, report.files),
                 _ => format!("Folders: {}, files: {}", report.folders, report.files),
-            })
+            };
+            if report.skipped_empty > 0 {
+                summary.push_str(&format!(
+                    ". {} {}",
+                    l.text("Empty files skipped:", "Пропущено пустых:"),
+                    report.skipped_empty
+                ));
+            }
+            Ok(summary)
         }
         Action::DownloadSelection { ids, path } => {
             permits(m, "download")?;

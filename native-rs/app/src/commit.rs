@@ -30,6 +30,11 @@ fn candidate(m: StorageMessage) -> Result<Option<IndexMessage>, CommitError> {
         chunk,
     }))
 }
+const HISTORY_PAGES: usize = 100;
+pub(crate) fn history_has_room(used: usize, planned: usize) -> bool {
+    used.checked_add(planned)
+        .is_some_and(|n| n < HISTORY_PAGES * 100)
+}
 impl Backend<'_> {
     pub(crate) async fn history(
         &self,
@@ -38,7 +43,7 @@ impl Backend<'_> {
         let mut items = BTreeMap::new();
         let mut before = None;
         let mut finished = false;
-        for _ in 0..100 {
+        for _ in 0..HISTORY_PAGES {
             let page = self
                 .tg
                 .history(self.channel, before, 100)

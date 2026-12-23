@@ -1084,7 +1084,6 @@ impl App {
         source: &Path,
         folder_id: Option<&str>,
     ) -> Result<Value, E> {
-        use tokio::io::{AsyncReadExt, BufReader};
         self.check_ready()?;
         if self.live_requested && !self.can_native_upload() {
             return Err("remote upload unavailable".into());
@@ -1115,43 +1114,23 @@ impl App {
         let source = ordinary_native_file(source).await?;
         let before = source.metadata().await?;
         let expected = before.len();
-        let ceiling = if self.telegram.is_some() { 2u64 } else { 4u64 } * 1024 * 1024 * 1024;
-        if self.live_requested && (expected == 0 || expected > ceiling) {
-            return Err(LocalFolderImportError::RemoteFileLimit.into());
+        if self.live_requested {
+            native_folder::document_parts(expected)?;
         }
-        if expected > ceiling {
-            return Err("file exceeds upload limit".into());
-        }
-        // A complete snapshot is staged before sending or committing. No source
-        // writes; a short or growing source leaves no visible catalog object.
-        let objects = self.profile.join("objects");
-        storage::session_dir(&objects)?;
-        let tmp = tempfile::NamedTempFile::new_in(&objects)?;
-        let mut dst = tokio::fs::File::from_std(tmp.reopen()?);
-        let mut src = BufReader::with_capacity(256 * 1024, source.take(expected + 1));
-        if tokio::io::copy_buf(&mut src, &mut dst).await? != expected {
-            return Err("source size changed during upload".into());
-        }
-        let after = src.into_inner().into_inner().metadata().await?;
-        if native_source_changed(&before, &after) {
-            return Err("source changed during upload".into());
-        }
-        dst.flush().await?;
-        dst.sync_all().await?;
-        drop(dst);
         let id = uuid::Uuid::new_v4().to_string();
         let row = native_folder::file_record(&dir, name, &id, expected, now());
+        let plan = native_folder::Plan::single(row, source.into_std().await)?;
+        // Use the identical preflight/queue for either picker; a large direct file
+        // need not consume staging disk just to discover insufficient catalog room.
         if self.live_requested {
-            self.publish_upload(native_folder::UploadBatch {
-                records: vec![row],
-                payloads: vec![(id.clone(), tmp)],
-            })
-            .await?;
+            let (batch, _) = plan.stage_remote(&self.profile).await?;
+            self.publish_upload(batch, |_, _, _, _| {}).await?;
         } else {
-            tmp.persist_noclobber(objects.join(&id))?;
-            let mut files = self.files.clone();
-            files.push(row);
-            self.save(files).await?;
+            plan.check_local_catalog(&self.files)?;
+            let (rows, _) = plan.stage(&self.profile).await?.into_catalog_additions();
+            let mut next = self.files.clone();
+            next.extend(rows);
+            self.save(next).await?;
         }
         Ok(json!({"ok":true,"id":id,"size":expected}))
     }
@@ -1169,17 +1148,22 @@ impl App {
         &mut self,
         tree: LocalFolderTree,
         folder_id: Option<&str>,
+        progress: impl FnMut(usize, usize, u64, u64) + Send,
     ) -> Result<LocalFolderImportReport, E> {
         if !self.can_native_upload() || !self.native_write_allows("create_folder") {
             return Err("remote folder upload unavailable".into());
         }
         let plan = native_folder::plan(&self.files, folder_id, tree, now())?;
         let (batch, report) = plan.stage_remote(&self.profile).await?;
-        self.publish_upload(batch).await?;
+        self.publish_upload(batch, progress).await?;
         Ok(report)
     }
 
-    async fn publish_upload(&mut self, mut batch: native_folder::UploadBatch) -> Result<(), E> {
+    async fn publish_upload(
+        &mut self,
+        mut batch: native_folder::UploadBatch,
+        mut progress: impl FnMut(usize, usize, u64, u64) + Send,
+    ) -> Result<(), E> {
         let channel_id = self.channel.as_ref().ok_or("no channel")?.id;
         let mut next = self.files.clone();
         // Recheck account, owner, channel and encryption policy after staging.
@@ -1194,25 +1178,78 @@ impl App {
         }
         batch.prepare(channel_id)?;
         next.extend_from_slice(&batch.records);
-        cat::prepare_commit(&self.snapshot, &next, now())?;
+        let planned = cat::prepare_commit(&self.snapshot, &next, now())?;
+        let documents =
+            batch
+                .records
+                .iter()
+                .filter(|r| !r.is_dir())
+                .try_fold(0usize, |sum, r| {
+                    sum.checked_add(r.segments().len())
+                        .ok_or("too many documents")
+                })?;
+        let head = t
+            .history(channel, None, 1)
+            .await?
+            .first()
+            .map_or(0, |m| m.id.max(0) as usize);
+        // IDs can have gaps; only use the high-water mark as a *safe* fast path.
+        // If needed, count actual history rather than rejecting a sparse channel.
+        let reserve = documents
+            .saturating_add(planned.chunks.len().saturating_mul(2))
+            .saturating_add(2);
+        if !crate::commit::history_has_room(head, reserve) {
+            let mut used = 0usize;
+            crate::commit::Backend { tg: t, channel }
+                .history(|_| used += 1)
+                .await?;
+            if !crate::commit::history_has_room(used, reserve) {
+                return Err(LocalFolderImportError::CatalogCapacity.into());
+            }
+        }
+        let total_files = batch.file_count();
+        let mut current_file = 0usize;
         next.truncate(self.files.len());
 
         // Never publish a partial tree or delete a possibly accepted message.
         // Recovery captions retain each parent path if publication fails.
         self.loaded = false;
         let added = batch
-            .send(async |row, path| {
-                let mut caption = format!("teledrive_file:{}", json!({"folder":row.folder_path()}));
-                if caption.encode_utf16().count() > 1024 {
-                    caption = "teledrive_file:{\"folder\":\"/\"}".into();
+            .send(async |row, path, part| {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                if part.index == 0 {
+                    current_file += 1;
                 }
-                Ok(
-                    t.upload_file(channel, path, row.name(), row.mime(), &caption)
-                        .await?,
+                progress(current_file, total_files, part.index + 1, part.count);
+                let (document, caption) = part.wire_labels(row);
+                let mut f = tokio::fs::File::open(path).await?;
+                f.seek(std::io::SeekFrom::Start(part.offset)).await?;
+                Ok(t.upload_stream(
+                    channel,
+                    &mut f.take(part.size),
+                    part.size,
+                    &document,
+                    row.mime(),
+                    &caption,
                 )
+                .await?)
             })
             .await
             .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
+        // Reconfirm ownership and account even if a long queue outlived its initial check.
+        let confirmed = crate::commit::owned_native_channel(t, channel_id)
+            .await
+            .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
+        if let Some(binding) = self.native_write_binding
+            && t.account_identity()
+                .await
+                .map_err(|_| LocalFolderImportError::RemoteUnverified)?
+                .id
+                != binding.account_id
+        {
+            return Err(LocalFolderImportError::RemoteUnverified.into());
+        }
+        let channel = &confirmed;
         next.extend(added);
         self.snapshot = crate::commit::save(t, channel, &self.snapshot, &next)
             .await
@@ -1236,6 +1273,7 @@ impl App {
             return Err("folder import is available only in the offline local drive".into());
         }
         let plan = native_folder::plan(&self.files, folder_id, tree, now())?;
+        plan.check_local_catalog(&self.files)?;
         let stage = plan.stage(&self.profile).await?;
         let mut next = self.files.clone();
         next.try_reserve_exact(stage.count())?;

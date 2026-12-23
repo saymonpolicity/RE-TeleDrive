@@ -41,6 +41,17 @@ fn ordinary_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+// Previously acknowledged segments of an interrupted upload are not standalone
+// files. Keep them available for manifest-backed recovery, never as raw orphans.
+fn segment_caption(text: &str) -> bool {
+    text.starts_with("teledrive_file_part:")
+        || text
+            .strip_prefix("teledrive_file:")
+            .and_then(|v| serde_json::from_str::<Value>(v).ok())
+            .and_then(|v| v.get("totalSegs").and_then(Value::as_u64))
+            .is_some_and(|count| count > 1)
+}
+
 fn candidates(
     history: &[cat::IndexMessage],
     current: &[cat::TeleFile],
@@ -117,7 +128,8 @@ fn candidates(
         }
     }
     documents.retain(|d| {
-        !referenced.contains(&d.number("messageId"))
+        !d.flag("nativeRecoverySegment")
+            && !referenced.contains(&d.number("messageId"))
             && used.insert(d.number("messageId"))
             && ordinary_name(d.name())
             && !d.is_dir()
@@ -199,6 +211,9 @@ impl App {
                 f.0.remove("nativeBlob");
                 f.set("messageId", m.id);
                 f.set("channelId", channel_id.as_str());
+                if segment_caption(&m.text) {
+                    f.set("nativeRecoverySegment", true);
+                }
                 docs.push(f);
             }
         })

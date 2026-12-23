@@ -460,6 +460,7 @@ fn direct_local_folder_import_identifies_synthetic_stage_boundaries() {
         let no_payload = folder_source::preflight(&selected_no_payload, &profile)
             .map_err(|e| format!("preflight={e:?}"));
         let plain_payload = fs::File::open(ordinary)
+            .and_then(re_teledrive::native_session::SelectedSource::from_file)
             .map(|source| LocalFolderTree {
                 root: "PlainReadHandle".into(),
                 entries: vec![LocalFolderEntry::File {

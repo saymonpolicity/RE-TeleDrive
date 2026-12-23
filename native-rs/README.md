@@ -2,7 +2,7 @@
 
 **Status: opt-in development port, not a replacement release.** The reference application is [senapati484/teledrive](https://github.com/senapati484/teledrive), pinned to `4b381a309d4921ea194fd48a2f25a483f0f2984c`. The original React/Tauri application, installers, assets, notices and license have not been replaced. This directory contains the new implementation: Rust native host, authenticated Telegram transport, storage and transfer engines, content/backup services, and Rust/WASM user interface. Refer to [the parity ledger](PARITY.md) before working with live data. This is **not** an upstream release.
 
-[Краткий запуск на Windows (RU)](START-RU.md) · [Validation results](VALIDATION.md) · [File ownership](OWNERSHIP.md)
+[Validation results](VALIDATION.md) · [File ownership](OWNERSHIP.md)
 
 ## Run locally without a Telegram account
 

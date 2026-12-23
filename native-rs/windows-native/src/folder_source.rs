@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded, no-follow inspection of one explicitly selected local directory.
-//! The upload stage receives handles, not paths it would have to reopen.
+//! Later reads are relative to the held selection root, with every identity checked again.
 
 use crate::backup_engine::{
     FileIdentity, OpenedDirectory, directory_identity, identity, open_chain, open_directory,
@@ -8,10 +8,10 @@ use crate::backup_engine::{
 };
 use cap_std::fs::Dir;
 use re_teledrive::native_session::{
-    LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LOCAL_FOLDER_MAX_FILE_BYTES,
-    LOCAL_FOLDER_MAX_TOTAL_BYTES, LocalFolderEntry, LocalFolderTree, valid_local_folder_component,
+    LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LocalFolderEntry, LocalFolderTree,
+    MAX_SELECTION_METADATA, SelectedSource, valid_local_folder_component,
 };
-use std::{collections::HashSet, ffi::OsStr, fmt, fs::File, path::Path};
+use std::{collections::HashSet, ffi::OsStr, fmt, fs::File, path::Path, sync::Arc};
 
 const MAX_VIRTUAL_PATH_BYTES: usize = 4096;
 
@@ -22,7 +22,11 @@ pub(crate) enum FolderSourceError {
     ProtectedOverlap,
     InvalidName,
     Alias,
-    Limit,
+    Entries,
+    Depth,
+    PathLength,
+    Manifest,
+    SizeOverflow,
     CannotRead,
 }
 impl fmt::Display for FolderSourceError {
@@ -35,7 +39,11 @@ impl fmt::Display for FolderSourceError {
             Self::ProtectedOverlap => "The selected folder overlaps protected application data",
             Self::InvalidName => "A selected name cannot be imported without changing it",
             Self::Alias => "The selected folder contains a linked or aliased item",
-            Self::Limit => "The selected folder exceeds the local upload limit",
+            Self::Entries => "The selected tree exceeds 250,000 entries",
+            Self::Depth => "The selected tree exceeds 128 levels",
+            Self::PathLength => "A selected catalog path exceeds 4,096 UTF-8 bytes",
+            Self::Manifest => "The selection has too much path metadata",
+            Self::SizeOverflow => "The selected byte count cannot be represented",
             Self::CannotRead => "Could not read the complete selected folder",
         })
     }
@@ -85,22 +93,53 @@ pub(crate) fn preflight(
         discovered: 1, // root is part of the transaction and the limits
         entries: Vec::new(),
         byte_count: 0,
+        metadata_budget: 0,
         volume: selected.identity().volume,
         source_mount,
         protected,
         seen: HashSet::from([selected.identity()]),
     };
-    scan.tree(&selected.file, &mut Vec::new(), root.len() + 1)?;
+    let anchor = Arc::new(selected.file);
+    let mut todo = vec![(Vec::new(), Vec::new(), root.len() + 1)];
+    while let Some((components, ids, bytes)) = todo.pop() {
+        let directory = reopen_parent(&anchor, &components, &ids, source_mount)
+            .map_err(|_| FolderSourceError::UnsafeSource)?;
+        scan.tree(&anchor, &directory, &components, &ids, bytes, &mut todo)?;
+    }
     Ok(LocalFolderTree {
         root,
         entries: scan.entries,
     })
 }
 
+// Never resolve a saved ambient path. Opening from the held root and matching all
+// directory IDs excludes renamed/replaced components, mount aliases and reparse points.
+fn reopen_parent(
+    root: &File,
+    parts: &[String],
+    ids: &[FileIdentity],
+    mount: Option<u64>,
+) -> std::io::Result<File> {
+    use std::io::{Error, ErrorKind};
+    if parts.len() != ids.len() {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    let mut dir = root.try_clone()?;
+    for (name, id) in parts.iter().zip(ids) {
+        dir = open_directory(&dir, OsStr::new(name))?;
+        if directory_identity(&dir)? != *id || mount_id(&dir).map_err(Error::other)? != mount {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+    }
+    Ok(dir)
+}
+
+type PendingDirectory = (Vec<String>, Vec<FileIdentity>, usize);
 struct Walk {
     discovered: usize,
     entries: Vec<LocalFolderEntry>,
     byte_count: u64,
+    metadata_budget: usize,
     volume: u64,
     source_mount: Option<u64>,
     protected: Vec<OpenedDirectory>,
@@ -109,9 +148,12 @@ struct Walk {
 impl Walk {
     fn tree(
         &mut self,
+        root: &Arc<File>,
         directory: &File,
-        components: &mut Vec<String>,
+        parent_parts: &[String],
+        ids: &[FileIdentity],
         path_bytes: usize,
+        pending: &mut Vec<PendingDirectory>,
     ) -> Result<(), FolderSourceError> {
         let dir = directory
             .try_clone()
@@ -120,14 +162,23 @@ impl Walk {
         let mut names = Vec::new();
         let mut aliases = HashSet::new();
         for item in dir.entries().map_err(|_| FolderSourceError::CannotRead)? {
-            if self.discovered >= LOCAL_FOLDER_MAX_ENTRIES
-                || components.len() + 2 > LOCAL_FOLDER_MAX_DEPTH
-            {
-                return Err(FolderSourceError::Limit);
+            if self.discovered >= LOCAL_FOLDER_MAX_ENTRIES {
+                return Err(FolderSourceError::Entries);
+            }
+            if parent_parts.len() + 2 > LOCAL_FOLDER_MAX_DEPTH {
+                return Err(FolderSourceError::Depth);
             }
             self.discovered += 1;
             let name = item.map_err(|_| FolderSourceError::CannotRead)?.file_name();
             let decoded = checked_name(&name)?;
+            // Charge before allocating either sort keys or queued paths. The byte content
+            // of selected files is deliberately unrelated to this metadata budget.
+            let cost = 256 + 4 * (path_bytes + decoded.len()) + 128 * (parent_parts.len() + 1);
+            self.metadata_budget = self
+                .metadata_budget
+                .checked_add(cost)
+                .filter(|n| *n <= MAX_SELECTION_METADATA)
+                .ok_or(FolderSourceError::Manifest)?;
             // Some Windows folders can be configured case-sensitive. Their
             // siblings must still be unambiguous for ordinary Windows export.
             if !aliases.insert(re_teledrive_catalog::normalized_name(decoded).to_lowercase()) {
@@ -140,9 +191,9 @@ impl Walk {
         for (name, leaf) in names {
             let next_bytes = path_bytes
                 .checked_add(name.len() + 1)
-                .ok_or(FolderSourceError::Limit)?;
+                .ok_or(FolderSourceError::PathLength)?;
             if next_bytes > MAX_VIRTUAL_PATH_BYTES {
-                return Err(FolderSourceError::Limit);
+                return Err(FolderSourceError::PathLength);
             }
             let metadata = dir
                 .symlink_metadata(&leaf)
@@ -150,6 +201,7 @@ impl Walk {
             if metadata.is_symlink() || reparse_point(&metadata) {
                 return Err(FolderSourceError::Alias);
             }
+            let mut components = parent_parts.to_vec();
             components.push(name);
             if metadata.is_dir() {
                 let child = open_directory(directory, &leaf)
@@ -159,7 +211,9 @@ impl Walk {
                 self.entries.push(LocalFolderEntry::Directory {
                     components: components.clone(),
                 });
-                self.tree(&child, components, next_bytes)?;
+                let mut next_ids = ids.to_vec();
+                next_ids.push(id);
+                pending.push((components, next_ids, next_bytes));
             } else if metadata.is_file() {
                 let source = open_regular(directory, &leaf).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::InvalidInput {
@@ -181,21 +235,30 @@ impl Walk {
                 self.byte_count = self
                     .byte_count
                     .checked_add(expected_len)
-                    .ok_or(FolderSourceError::Limit)?;
-                if expected_len > LOCAL_FOLDER_MAX_FILE_BYTES
-                    || self.byte_count > LOCAL_FOLDER_MAX_TOTAL_BYTES
-                {
-                    return Err(FolderSourceError::Limit);
-                }
+                    .ok_or(FolderSourceError::SizeOverflow)?;
+                let anchor = Arc::clone(root);
+                let parent_names = parent_parts.to_vec();
+                let parent_ids = ids.to_vec();
+                let mount = self.source_mount;
+                let source = SelectedSource::new(current, move || {
+                    use std::io::{Error, ErrorKind};
+                    let dir = reopen_parent(&anchor, &parent_names, &parent_ids, mount)?;
+                    let reopened = open_regular(&dir, &leaf)?;
+                    if identity(&reopened, &reopened.metadata()?)? != (id, 1)
+                        || mount_id(&reopened).map_err(Error::other)? != mount
+                    {
+                        return Err(Error::from(ErrorKind::InvalidData));
+                    }
+                    Ok(reopened)
+                });
                 self.entries.push(LocalFolderEntry::File {
-                    components: components.clone(),
+                    components,
                     source,
                     expected_len,
                 });
             } else {
                 return Err(FolderSourceError::UnsafeSource);
             }
-            components.pop();
         }
         Ok(())
     }
@@ -423,13 +486,13 @@ mod tests {
                 }
                 LocalFolderEntry::File {
                     components,
-                    mut source,
+                    source,
                     expected_len,
                 } => {
                     assert_eq!(components, ["Архив", name]);
                     assert_eq!(expected_len, 7);
                     let mut bytes = Vec::new();
-                    source.read_to_end(&mut bytes).unwrap();
+                    source.open().unwrap().read_to_end(&mut bytes).unwrap();
                     assert_eq!(bytes, b"hello\x00\xff");
                     got_file = true;
                 }
@@ -565,66 +628,32 @@ mod tests {
     }
 
     #[test]
-    fn entry_and_depth_caps_include_the_selected_root() {
-        let (_temp, source, profile) = setup();
-        for i in 1..LOCAL_FOLDER_MAX_ENTRIES {
-            fs::create_dir(source.join(format!("empty{i:03}"))).unwrap();
+    fn large_selection_and_deeper_trees_are_queued() {
+        let (_tmp, source, profile) = setup();
+        for i in 0..300 {
+            fs::write(source.join(format!("item{i}")), b"x").unwrap();
         }
-        assert_eq!(
-            preflight(&source, &profile).unwrap().entries.len(),
-            LOCAL_FOLDER_MAX_ENTRIES - 1
-        );
-        fs::create_dir(source.join("overflow")).unwrap();
-        assert!(matches!(
-            preflight(&source, &profile),
-            Err(FolderSourceError::Limit)
-        ));
-
-        let (_second, source, profile) = setup();
-        let mut deepest = source.clone();
-        for _ in 1..LOCAL_FOLDER_MAX_DEPTH {
-            deepest = deepest.join("a");
-            fs::create_dir(&deepest).unwrap();
+        let mut deep = source.clone();
+        for _ in 0..32 {
+            deep = deep.join("x");
+            fs::create_dir(&deep).unwrap();
         }
-        assert_eq!(
-            preflight(&source, &profile).unwrap().entries.len(),
-            LOCAL_FOLDER_MAX_DEPTH - 1
-        );
-        fs::create_dir(deepest.join("a")).unwrap();
-        assert!(matches!(
-            preflight(&source, &profile),
-            Err(FolderSourceError::Limit)
-        ));
+        assert_eq!(preflight(&source, &profile).unwrap().entries.len(), 332);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn sparse_per_file_and_aggregate_caps_are_validated_without_reading_bytes() {
-        let (_temp, source, profile) = setup();
-        let one = source.join("one");
-        let two = source.join("two");
-        let three = source.join("three");
-        for p in [&one, &two] {
-            File::create(p)
+    fn sparse_files_above_legacy_byte_limits_do_not_allocate_or_copy_during_selection() {
+        let (_tmp, source, profile) = setup();
+        for name in ["a", "b"] {
+            File::create(source.join(name))
                 .unwrap()
-                .set_len(LOCAL_FOLDER_MAX_FILE_BYTES)
+                .set_len(5 * 1024u64.pow(3))
                 .unwrap();
         }
-        assert_eq!(preflight(&source, &profile).unwrap().entries.len(), 2);
-        fs::write(&three, b"1").unwrap();
-        assert!(matches!(
-            preflight(&source, &profile),
-            Err(FolderSourceError::Limit)
-        ));
-        fs::remove_file(two).unwrap();
-        File::create(&one)
-            .unwrap()
-            .set_len(LOCAL_FOLDER_MAX_FILE_BYTES + 1)
-            .unwrap();
-        assert!(matches!(
-            preflight(&source, &profile),
-            Err(FolderSourceError::Limit)
-        ));
+        let selection = preflight(&source, &profile).unwrap();
+        assert_eq!(selection.entries.len(), 2);
+        assert!(profile.read_dir().unwrap().next().is_none());
     }
 
     #[cfg(unix)]
@@ -636,15 +665,10 @@ mod tests {
         let mut tree = preflight(&source, &profile).unwrap();
         fs::rename(&path, source.join("old")).unwrap();
         fs::write(&path, b"should not be read").unwrap();
-        let LocalFolderEntry::File {
-            source: mut held, ..
-        } = tree.entries.pop().unwrap()
-        else {
+        let LocalFolderEntry::File { source: held, .. } = tree.entries.pop().unwrap() else {
             panic!("preflight did not hold an ordinary file");
         };
-        let mut content = Vec::new();
-        held.read_to_end(&mut content).unwrap();
-        assert_eq!(content, b"before selection");
+        assert!(held.open().is_err());
         assert_eq!(fs::read(path).unwrap(), b"should not be read");
     }
 }

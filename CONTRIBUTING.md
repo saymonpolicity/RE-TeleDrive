@@ -7,16 +7,16 @@ RE-TeleDrive is an open-source Rust rewrite of [TeleDrive](https://github.com/se
 You’ll need Git, PowerShell, [Rustup](https://rustup.rs/), and Visual Studio Build Tools with **Desktop development with C++** (the x64 MSVC toolchain and a Windows SDK). The native app does not require Node.js or WebView2.
 
 ```powershell
-git clone --branch folio-native https://github.com/saymonpolicity/RE-TeleDrive.git
+git clone --branch main https://github.com/saymonpolicity/RE-TeleDrive.git
 Set-Location RE-TeleDrive
 git switch -c fix/your-change
 ```
 
-Open native code PRs against `folio-native` while it is the active branch. For changes to the repository’s top-level documentation only, start from `main` instead. When you’re ready to share changes, push your branch to your fork and open a [pull request](https://github.com/saymonpolicity/RE-TeleDrive/pulls) against the appropriate base.
+Open native code and documentation PRs against `main`. When you’re ready to share changes, push your branch to your fork and open a [pull request](https://github.com/saymonpolicity/RE-TeleDrive/pulls) against the appropriate base.
 
 ## Build and test on Windows
 
-Run these commands from the repository root. The toolchain and target match the [native Windows workflow](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/.github/workflows/re-teledrive-windows-native.yml). Run the native tests in an interactive Windows session: they run one at a time because some share GUI focus.
+Run these commands from the repository root. The toolchain and target match the [native Windows workflow](https://github.com/saymonpolicity/RE-TeleDrive/blob/main/.github/workflows/re-teledrive-windows-native.yml). Run the native tests in an interactive Windows session: they run one at a time because some share GUI focus.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
@@ -38,7 +38,7 @@ $profile = Join-Path $env:LOCALAPPDATA ('RE-TeleDrive-test-' + [guid]::NewGuid()
 & $exe --offline --profile $profile
 ```
 
-For an optional automated GUI smoke test and binary checks, see [Native Windows CI](https://github.com/saymonpolicity/RE-TeleDrive/blob/folio-native/native-rs/windows-native/CI.md). Use disposable local profiles and sample files. No Telegram credentials are needed; these checks do not validate a live Telegram session.
+For an optional automated GUI smoke test and binary checks, see [Native Windows CI](https://github.com/saymonpolicity/RE-TeleDrive/blob/main/native-rs/windows-native/CI.md). Use disposable local profiles and sample files. No Telegram credentials are needed; these checks do not validate a live Telegram session.
 
 ## Share feedback or open a pull request
 

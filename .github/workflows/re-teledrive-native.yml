@@ -1,12 +1,8 @@
-name: RE-TeleDrive native builds
+name: Legacy cross-platform preview (manual)
+
 on:
   workflow_dispatch:
-  push:
-    branches: [rust-port]
-    paths:
-      - native-rs/**
-      - '!native-rs/android/**'
-      - .github/workflows/re-teledrive-native.yml
+
 permissions:
   contents: read
 concurrency:

@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-const LIMIT: u64 = 128 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 128 * 1024 * 1024;
 const PREFERENCES_LIMIT: u64 = 4096;
 pub fn private_dir(p: &Path) -> Result<(), E> {
     let meta = fs::symlink_metadata(p)?;

@@ -1111,8 +1111,8 @@ const ABOUT: &[SettingRow] = &[
         "",
         "Download a build",
         "Скачать сборку",
-        "View successful Windows builds for folio-native on GitHub Actions.",
-        "Открыть успешные сборки Windows для folio-native в GitHub Actions."
+        "View successful Windows builds for main on GitHub Actions.",
+        "Открыть успешные сборки Windows для main в GitHub Actions."
     ),
 ];
 
@@ -1184,10 +1184,10 @@ pub fn link_for(key: &str) -> Option<&'static str> {
     match key {
         "notification_permission" => Some("ms-settings:notifications"),
         "whats_new" => Some(
-            "https://github.com/saymonpolicity/RE-TeleDrive/commits/folio-native/native-rs/windows-native/",
+            "https://github.com/saymonpolicity/RE-TeleDrive/commits/main/native-rs/windows-native/",
         ),
         "windows_builds" => Some(
-            "https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native+is%3Asuccess",
+            "https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Amain+is%3Asuccess",
         ),
         "project_source" | "project_star" => Some("https://github.com/saymonpolicity/RE-TeleDrive"),
         "project_issues" => Some("https://github.com/saymonpolicity/RE-TeleDrive/issues"),

@@ -46,7 +46,6 @@ with TemporaryDirectory(prefix="re-teledrive-preview-") as work:
     shutil.copy2(shell, stage / shell.name)
     shutil.copytree(assets, stage / "ui")
     shutil.copy2(native.parent / "LICENSE", stage)
-    shutil.copy2(native / "START-RU.md", stage)
     if suffix:
         (stage / "START.cmd").write_text(
             '@echo off\n"%~dp0re-teledrive-desktop.exe" --offline --assets "%~dp0ui"\n',

@@ -3791,6 +3791,11 @@ unsafe fn paint_body(
             if let Some(bar) = l.selection {
                 bar.paint(dc, l, dirty, s, h, &f, p, source);
             }
+            if let Some(panel) = l.transfer_panel
+                && dirty.overlap(panel.bounds).is_some()
+            {
+                panel.paint(dc, &s.transfers, lang, h, &f, p);
+            }
             return true;
         }
         if !crate::motion_surface::fill(dc, dirty, p.background) {
@@ -4322,7 +4327,9 @@ unsafe fn paint_body(
         if let Some(bar) = l.selection {
             bar.paint(dc, l, dirty, s, h, &f, p, source);
         }
-        if let Some(panel) = l.transfer_panel {
+        if let Some(panel) = l.transfer_panel
+            && dirty.overlap(panel.bounds).is_some()
+        {
             panel.paint(dc, &s.transfers, lang, h, &f, p);
         }
         true
@@ -4608,6 +4615,89 @@ mod tests {
                 }
                 assert_eq!(dirty.pixel(view.x, view.y - 1), OLD);
                 assert_eq!(dirty.pixel(view.x, view.bottom()), OLD);
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_drive_viewport_keeps_transfer_panel_above_cards() {
+        use crate::state::{
+            TransferDirection, TransferItem, TransferPanelState, TransferStatus,
+        };
+        let mut s = Snapshot::starting(crate::state::Mode::Offline);
+        s.ready = true;
+        s.catalog_loaded = true;
+        s.busy = false;
+        s.rows = (0..120)
+            .map(|i| Row {
+                id: format!("row-{i}"),
+                name: format!("File {i}.bin"),
+                path: "/".into(),
+                is_dir: i < 4,
+                size: 1024,
+                modified: 0,
+                mime: "application/octet-stream".into(),
+                starred: false,
+                archived: false,
+                trashed: false,
+            })
+            .collect();
+        s.transfers = TransferPanelState {
+            visible: true,
+            generation: 1,
+            items: (0..4)
+                .map(|i| TransferItem {
+                    id: i + 1,
+                    direction: TransferDirection::Upload,
+                    name: format!("upload-{i}.bin"),
+                    size: 2048,
+                    progress_pct: if i == 0 { 55 } else { 0 },
+                    status: if i == 0 {
+                        TransferStatus::Active
+                    } else {
+                        TransferStatus::Pending
+                    },
+                    detail: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let client = Rect::new(0, 0, 1280, 720);
+        for (grid, p) in [
+            (true, Palette::standard(true)),
+            (false, Palette::standard(false)),
+        ] {
+            s.grid = grid;
+            let layout = Layout::new(client, 96, &s, 0).with_transfer_panel(&s, false, 0);
+            let panel = layout.transfer_panel.unwrap();
+            let right = layout.scrollbar().unwrap().track.right();
+            let view = Rect::new(
+                layout.list.x,
+                layout.list.y,
+                right - layout.list.x,
+                layout.list.h,
+            );
+            assert!(only_drive_viewport(layout, view, &s));
+            let overlap = view.overlap(panel.bounds).expect("panel overlaps viewport");
+            let full = Pixels::new(client.w, client.h);
+            let dirty = Pixels::new(client.w, client.h);
+            unsafe {
+                assert!(
+                    render(full.dc, layout, client, &s, Hit::Nothing, p, "", "", false, false)
+                        .drawn
+                );
+                assert!(
+                    render(dirty.dc, layout, view, &s, Hit::Nothing, p, "", "", false, false).drawn
+                );
+            }
+            for x in (overlap.x..overlap.right()).step_by(17).chain([overlap.right() - 1]) {
+                for y in (overlap.y..overlap.bottom()).step_by(13).chain([overlap.bottom() - 1]) {
+                    assert_eq!(
+                        dirty.pixel(x, y),
+                        full.pixel(x, y),
+                        "panel z-order mismatch at grid={grid}: {x},{y}"
+                    );
+                }
             }
         }
     }

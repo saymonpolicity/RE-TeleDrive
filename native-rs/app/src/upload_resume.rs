@@ -208,6 +208,7 @@ fn diag_error_code(err: &E) -> &'static str {
     }
     if let Some(folder) = err.downcast_ref::<LocalFolderImportError>() {
         return match folder {
+            LocalFolderImportError::TransportDetail { diagnostic, .. } => diagnostic,
             LocalFolderImportError::RemoteUnverified => "folder_remote_unverified",
             LocalFolderImportError::TransferNotSent => "folder_not_sent",
             LocalFolderImportError::ReceiptUnavailable => "folder_receipt_unavailable",
@@ -1242,6 +1243,17 @@ impl ContextState {
             let _ = write!(b, "event=uncertain_recovered msg_id={}", proof.message_id);
         });
         Ok(Some(proof.message_id))
+    }
+    pub(super) fn abandon_uncertain(&mut self, row: &cat::TeleFile, digest: [u8; 32]) {
+        if let Ok(key) = UploadKey::new(
+            self.account,
+            self.channel,
+            &row.full_path(),
+            row.number("size"),
+            digest,
+        ) {
+            self.journal.abandon_pending(&key);
+        }
     }
     pub(super) fn conflicts(&self) -> usize {
         self.conflicts

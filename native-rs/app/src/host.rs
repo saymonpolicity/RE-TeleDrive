@@ -1227,8 +1227,10 @@ impl App {
         }
         if let Some(folder) = err.downcast_ref::<LocalFolderImportError>() {
             return match folder {
+                LocalFolderImportError::TransportDetail { diagnostic, .. } => diagnostic,
                 LocalFolderImportError::Wait { .. } => "folder_wait",
                 LocalFolderImportError::TransferNotSent => "folder_not_sent",
+                LocalFolderImportError::ReceiptUnavailable => "folder_receipt_unavailable",
                 LocalFolderImportError::Partial { .. } => "folder_partial",
                 LocalFolderImportError::PendingIndex { .. } => "folder_pending_index",
                 LocalFolderImportError::PublicationUnverified => "folder_pub_unverified",
@@ -1754,6 +1756,7 @@ impl App {
                                     {
                                         Some(msg_id)
                                     } else {
+                                        scope.abandon_uncertain(row, digest);
                                         crate::diag::warn("upload", |b| {
                                             use std::fmt::Write as _;
                                             let _ = write!(

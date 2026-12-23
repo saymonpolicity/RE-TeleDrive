@@ -472,6 +472,14 @@ impl Journal {
         self.issued.remove(key);
         Ok(())
     }
+    /// Release the in-memory reservation for an unrecoverable uncertain part
+    /// so later unrelated files can proceed. The durable pending intent stays
+    /// on disk and in memory so this key can never be cleared by `not_sent`
+    /// or resent.
+    pub(crate) fn abandon_pending(&mut self, key: &UploadKey) {
+        self.issued.remove(key);
+    }
+
     /// Clear a pending intent ONLY when the transport explicitly proves
     /// that this attempted part was not accepted. Timeout, disconnected or
     /// otherwise ambiguous replies do not count as proof. Existing confirmed
@@ -796,6 +804,31 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Journal::open(dir.path()).is_err());
         assert_eq!(fs::read(other).unwrap(), b"leave unchanged");
+    }
+
+    #[test]
+    fn abandoned_pending_blocks_same_key_but_allows_next_file() {
+        let dir = profile();
+        let k1 = key("/first.bin", 4, 1);
+        let k2 = key("/second.bin", 5, 2);
+        {
+            let mut j = Journal::open(dir.path()).unwrap();
+            j.begin(&k1, 0, 1, 4).unwrap();
+            assert!(j.begin(&k2, 0, 1, 5).is_err());
+            j.abandon_pending(&k1);
+            assert!(j.not_sent(&k1).is_err());
+            assert!(j.begin(&k1, 0, 1, 4).is_err());
+            assert!(j.lookup(&k1).unwrap().pending.is_some());
+            j.begin(&k2, 0, 1, 5).unwrap();
+            j.ack(&k2, 21, 2001).unwrap();
+        }
+        let mut j = Journal::open(dir.path()).unwrap();
+        assert!(j.lookup(&k1).unwrap().pending.is_some());
+        assert!(!j.lookup(&k1).unwrap().is_complete());
+        assert!(j.begin(&k1, 0, 1, 4).is_err());
+        assert!(j.not_sent(&k1).is_err());
+        assert!(j.lookup(&k2).unwrap().is_complete());
+        assert_eq!(j.lookup(&k2).unwrap().parts[0].message_id, 21);
     }
 
     #[test]

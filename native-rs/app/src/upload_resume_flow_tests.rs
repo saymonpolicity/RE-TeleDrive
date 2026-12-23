@@ -723,5 +723,47 @@ fn global_stop_and_uncertain_classifiers_unwrap_transport_details() {
     assert!(!is_uncertain_upload_error(&wrapped_not_sent));
 }
 
+#[tokio::test]
+async fn uncertain_file_abandoned_allows_next_file_in_same_context_to_upload() {
+    let (_tmp, profile, source1) = fixture(b"first-bytes");
+    let source2 = _tmp.path().join("fixture2");
+    fs::write(&source2, b"second-bytes").unwrap();
+    let row1 = row("first.bin", 11);
+    let mut row2 = row("second.bin", 12);
+    row2.set("id", "synthetic-row-id-2");
+    let hash1 = digest(b"first-bytes");
+    let hash2 = digest(b"second-bytes");
+    let net = FakeNetwork::with_attempts(&[Attempt::LostReply, Attempt::Accept]);
+    let mut s = open(&profile, HashMap::new(), false);
+
+    let err = s
+        .deliver_with(&net, &row1, &source1, part(0, 1, 0, 11), hash1)
+        .await
+        .unwrap_err();
+    assert!(is_uncertain_upload_error(&err));
+    s.abandon_uncertain(&row1, hash1);
+
+    // Uncertain file stays skipped on re-delivery in the same context.
+    assert_eq!(
+        s.deliver_with(&net, &row1, &source1, part(0, 1, 0, 11), hash1)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Next unrelated file uploads and acknowledges cleanly without ReceiptUnavailable.
+    let sent = s
+        .deliver_with(&net, &row2, &source2, part(0, 1, 0, 12), hash2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent > 0);
+    let key1 = UploadKey::new(ACCOUNT, CHANNEL, &row1.full_path(), 11, hash1).unwrap();
+    let key2 = UploadKey::new(ACCOUNT, CHANNEL, &row2.full_path(), 12, hash2).unwrap();
+    assert!(s.journal.lookup(&key1).unwrap().pending.is_some());
+    assert!(s.journal.lookup(&key2).unwrap().is_complete());
+    assert_eq!(net.log.lock().unwrap().send.len(), 2);
+}
+
 #[path = "checkpoint_flow.rs"]
 mod checkpoint_flow;

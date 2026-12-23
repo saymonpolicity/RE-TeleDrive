@@ -179,9 +179,8 @@ fn log_panic(info: &PanicHookInfo<'_>) {
     let Some(state) = LOGGER.get() else {
         return;
     };
-    let thread_name = std::thread::current()
-        .name()
-        .map_or("unnamed", |name| name);
+    let current_thread = std::thread::current();
+    let thread_name = current_thread.name().unwrap_or("unnamed");
     let mut fields = String::with_capacity(256);
     let _ = write!(fields, "event=panic thread={thread_name}");
     if let Some(loc) = info.location() {

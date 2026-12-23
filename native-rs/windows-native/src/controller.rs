@@ -232,6 +232,7 @@ impl Controller {
         let out = Arc::clone(&mailbox);
         let worker = thread::Builder::new()
             .name("RE-TeleDrive Session".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()

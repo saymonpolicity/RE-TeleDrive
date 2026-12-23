@@ -4621,6 +4621,7 @@ mod tests {
 
     #[test]
     fn dirty_drive_viewport_keeps_transfer_panel_above_cards() {
+        use crate::motion_surface::tests::Pixels;
         use crate::state::{
             TransferDirection, TransferItem, TransferPanelState, TransferStatus,
         };

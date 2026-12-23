@@ -110,7 +110,7 @@ pub enum LocalFolderImportError {
     Partial {
         files: usize,
         folders: usize,
-        reason: String,
+        reason: Box<LocalFolderImportError>,
     },
     RemoteFileLimit,
     RemoteEmptyFile,

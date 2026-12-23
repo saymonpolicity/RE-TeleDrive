@@ -2290,13 +2290,8 @@ fn upload_error(m: &mut Model, err: &(dyn std::error::Error + 'static)) -> Strin
             reason,
             ..
         }) => {
-            // The host returns confirmed counts and a sanitized reason; do not
-            // imply that the failed file was sent or that all writes failed.
-            let text = reason
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(256)
-                .collect::<String>();
+            // Only the known typed cause is displayed, in the current language.
+            let text = upload_error(m, reason.as_ref());
             format!(
                 "{} {files}. {} {folders}. {}: {text}",
                 l.text("Confirmed files:", "Подтверждено файлов:"),

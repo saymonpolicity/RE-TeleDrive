@@ -1362,12 +1362,11 @@ impl App {
                         return Err(e);
                     }
                     // Never expose source paths, channel names or raw transport text in a notice.
-                    let reason = e
-                        .downcast_ref::<LocalFolderImportError>()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            "Further files could not be confirmed. Refresh before retrying.".into()
-                        });
+                    let reason = Box::new(
+                        e.downcast_ref::<LocalFolderImportError>()
+                            .cloned()
+                            .unwrap_or(LocalFolderImportError::RemoteUnverified),
+                    );
                     return Err(LocalFolderImportError::Partial {
                         files: completed.files,
                         folders: completed.folders,

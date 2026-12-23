@@ -794,10 +794,18 @@ fn verified_upload_status_counts_noop_conflicts_and_unknowns_separately() {
     let error = re_teledrive::native_session::LocalFolderImportError::Partial {
         files: 32,
         folders: 2,
-        reason: "Telegram requested a wait".into(),
+        reason: Box::new(re_teledrive::native_session::LocalFolderImportError::Wait {
+            seconds: 73,
+        }),
     };
     let status = super::upload_error(&mut model, &error);
-    assert!(status.contains("32") && status.contains("2") && !status.contains("Ничего не"));
+    assert!(
+        status.contains("32")
+            && status.contains("2")
+            && status.contains("73")
+            && status.contains("подождать")
+            && !status.contains("Ничего не")
+    );
 }
 #[test]
 fn all_view_projects_2107_mixed_files_and_two_subfolders_without_truncation() {

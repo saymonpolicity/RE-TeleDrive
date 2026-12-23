@@ -413,3 +413,73 @@ async fn reimport_preserves_conflicts_and_missing_blobs_and_retries_an_interrupt
     let reopened = Session::open(profile, false, false).await.unwrap();
     assert_eq!(reopened.files(), final_catalog.as_slice());
 }
+
+#[tokio::test]
+async fn folder_checkpoint_precedes_content_and_only_durable_rows_survive_a_mid_batch_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("profile");
+    crate::storage::session_dir(&profile).unwrap();
+    let selected = tmp.path().join("fixture");
+    fs::write(&selected, b"x").unwrap();
+    let make = || {
+        tree(
+            "Drive",
+            std::iter::once(LocalFolderEntry::Directory {
+                components: vec!["sub".into()],
+            })
+            .chain((0..130).map(|i| {
+                synthetic_file(selected.clone(), vec!["sub".into(), format!("{i:03}.bin")])
+            }))
+            .collect(),
+        )
+    };
+    let p = resume_plan(&[], None, make(), 1, "-1007").unwrap();
+    let (mut b, _) = p.stage_remote(&profile).await.unwrap();
+    b.prepare(-1007).unwrap();
+    let mut chunks = b.checkpoints().unwrap().into_iter();
+    let mut durable = chunks
+        .next()
+        .unwrap()
+        .send(async |_, _, _| panic!("folder sent a document"))
+        .await
+        .unwrap();
+    assert_eq!(durable.len(), 2);
+    assert!(durable.iter().all(|r| r.is_dir()));
+    let mut id = 120;
+    let first = chunks
+        .next()
+        .unwrap()
+        .send(async |_, _, _| {
+            id += 1;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 64);
+    durable.extend(first);
+    let mut attempts = 0;
+    let stopped = chunks
+        .next()
+        .unwrap()
+        .send(async |_, _, _| {
+            attempts += 1;
+            if attempts == 7 {
+                return Err(LocalFolderImportError::Wait { seconds: 19 }.into());
+            }
+            id += 1;
+            Ok(id)
+        })
+        .await;
+    assert!(matches!(
+        stopped
+            .unwrap_err()
+            .downcast_ref::<LocalFolderImportError>(),
+        Some(LocalFolderImportError::Wait { seconds: 19 })
+    ));
+    assert_eq!(chunks.next().unwrap().file_count(), 2);
+    assert!(chunks.next().is_none());
+    let p = resume_plan(&durable, None, make(), 2, "-1007").unwrap();
+    assert_eq!(p.report.reused_folders, 2);
+    assert_eq!(p.checks.len(), 64);
+    assert_eq!(p.report.files, 66);
+}

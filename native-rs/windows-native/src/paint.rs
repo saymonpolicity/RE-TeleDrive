@@ -23,6 +23,8 @@ use windows_sys::Win32::{
 mod drive_header;
 #[path = "paint_selection.rs"]
 mod selection;
+#[path = "paint_transfer_panel.rs"]
+mod transfer_panel;
 pub use selection::Bulk;
 
 const HEADER_BRAND: &str = "RE-TeleDrive";
@@ -292,6 +294,10 @@ pub enum Hit {
     Logout,
     Auth,
     AuthQr,
+    TransferPanel,
+    TransferHeader,
+    TransferToggle,
+    TransferClose,
 }
 
 #[derive(Clone, Copy)]
@@ -560,6 +566,7 @@ pub struct Layout {
     new_visible: bool,
     content_top: i32,
     selection: Option<selection::Bar>,
+    pub transfer_panel: Option<transfer_panel::TransferPanelLayout>,
 }
 impl Layout {
     pub fn new(client: Rect, dpi: u32, s: &Snapshot, scroll: i32) -> Self {
@@ -694,7 +701,27 @@ impl Layout {
             new_visible: new_visible(s),
             content_top,
             selection,
+            transfer_panel: None,
         }
+    }
+    pub fn with_transfer_panel(
+        mut self,
+        s: &Snapshot,
+        minimized: bool,
+        scroll: i32,
+    ) -> Self {
+        self.transfer_panel = if s.scope != Scope::Settings {
+            transfer_panel::TransferPanelLayout::new(
+                self.client,
+                self.dpi,
+                &s.transfers,
+                minimized,
+                scroll,
+            )
+        } else {
+            None
+        };
+        self
     }
     /// Expand a scroll invalidation only when changed source pixels feed the
     /// translucent selection bar and the old damage would miss some of it.
@@ -1138,6 +1165,11 @@ impl Layout {
         None
     }
     pub fn hit(self, x: i32, y: i32, s: &Snapshot) -> Hit {
+        if let Some(panel) = self.transfer_panel
+            && let Some(hit) = panel.hit(x, y)
+        {
+            return hit;
+        }
         if !s.ready {
             if s.can_open_login_network_settings()
                 && self
@@ -4279,6 +4311,9 @@ unsafe fn paint_body(
         );
         if let Some(bar) = l.selection {
             bar.paint(dc, l, dirty, s, h, &f, p, source);
+        }
+        if let Some(panel) = l.transfer_panel {
+            panel.paint(dc, &s.transfers, lang, h, &f, p);
         }
         true
     }

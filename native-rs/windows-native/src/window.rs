@@ -402,6 +402,9 @@ struct State {
     awaiting_info: Option<(String, u64)>,
     shown_write_notice: Option<u64>,
     worker_stop_reported: bool,
+    transfer_minimized: bool,
+    transfer_scroll: i32,
+    transfer_generation: u64,
     inactive_backdrop: Option<inactive_backdrop::InactiveBackdrop>,
     privacy_since: Option<Instant>,
     profile: PathBuf,
@@ -503,6 +506,9 @@ impl State {
             awaiting_info: None,
             shown_write_notice: None,
             worker_stop_reported: false,
+            transfer_minimized: false,
+            transfer_scroll: 0,
+            transfer_generation: 0,
             inactive_backdrop: None,
             privacy_since: None,
             profile: PathBuf::new(),
@@ -524,15 +530,21 @@ impl State {
             self.scroll,
         );
         let visual = self.search_edit.visual();
-        layout.with_search_visual(
-            if visual == crate::window_search::SearchVisual::Focused {
-                100
-            } else {
-                0
-            },
-            visual == crate::window_search::SearchVisual::Hovered,
-            !self.edit.is_null() && GetWindowTextLengthW(self.edit) > 0,
-        )
+        layout
+            .with_search_visual(
+                if visual == crate::window_search::SearchVisual::Focused {
+                    100
+                } else {
+                    0
+                },
+                visual == crate::window_search::SearchVisual::Hovered,
+                !self.edit.is_null() && GetWindowTextLengthW(self.edit) > 0,
+            )
+            .with_transfer_panel(
+                self.ctl.snapshot(),
+                self.transfer_minimized,
+                self.transfer_scroll,
+            )
     }
     unsafe fn invalidate(&self, hwnd: HWND) {
         InvalidateRect(hwnd, null(), 0);
@@ -702,6 +714,12 @@ impl State {
             crate::window_lifecycle::record(crate::window_lifecycle::Event::StorageWorkerStopped);
         }
         if changed {
+            let gen = self.ctl.snapshot().transfers.generation;
+            if gen != self.transfer_generation {
+                self.transfer_generation = gen;
+                self.transfer_minimized = false;
+                self.transfer_scroll = 0;
+            }
             if self.ctl.snapshot().theme != self.theme {
                 self.refresh_colors(h);
             }
@@ -963,6 +981,19 @@ impl State {
                 }
             }
             Hit::Brand => self.dispatch(h, Action::Navigate(Scope::Drive)),
+            Hit::TransferHeader | Hit::TransferToggle => {
+                self.transfer_minimized = !self.transfer_minimized;
+                self.invalidate(h);
+            }
+            Hit::TransferClose => {
+                if self.ctl.snapshot().transfers.active_count() > 0 {
+                    self.transfer_minimized = true;
+                } else {
+                    let _ = self.ctl.dispatch(Action::ClearTransfers);
+                }
+                self.invalidate(h);
+            }
+            Hit::TransferPanel => {}
             Hit::Settings | Hit::AccountAvatar => self.open_settings(h),
             Hit::Search => self.focus_search(false),
             Hit::SearchClear => {
@@ -2755,8 +2786,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let mut p = POINT { x, y };
             if ScreenToClient(h, &mut p) == 0
                 || a.suggestion_pointer(h, p.x, p.y, Instant::now()).0
-                || !a.wheel_owns_point(h, p.x, p.y)
             {
+                return 0;
+            }
+            let delta = (w >> 16) as u16 as i16 as i32;
+            if delta != 0
+                && let Some(panel) = a.layout(h).transfer_panel
+                && !panel.minimized
+                && panel.body.contains(p.x, p.y)
+            {
+                let step = -delta * panel.p(36) / 120;
+                a.transfer_scroll = a
+                    .transfer_scroll
+                    .saturating_add(step)
+                    .clamp(0, panel.max_scroll);
+                a.invalidate(h);
+                return 0;
+            }
+            if !a.wheel_owns_point(h, p.x, p.y) {
                 return 0;
             }
             if let Some(dispatched) = wheel_dispatched
@@ -2767,7 +2814,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 PostMessageW(h, WM_CLOSE, 0, 0);
                 return 0;
             }
-            let delta = (w >> 16) as u16 as i16 as i32;
             if delta != 0 && a.frame_diagnostics.is_some() {
                 let route = a.diagnostic_route();
                 let offset = a.diagnostic_offset();

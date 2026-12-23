@@ -136,7 +136,7 @@ trait Documents: Sync {
         id: i32,
         name: &str,
         size: u64,
-        caption: &str,
+        caption: Option<&str>,
     ) -> Result<OrdinaryDocumentId, E>;
     async fn compare(
         &self,
@@ -144,7 +144,7 @@ trait Documents: Sync {
         id: i32,
         name: &str,
         size: u64,
-        caption: &str,
+        caption: Option<&str>,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E>;
     async fn send(
@@ -167,12 +167,20 @@ impl Documents for OwnedDocuments<'_> {
         id: i32,
         name: &str,
         size: u64,
-        caption: &str,
+        caption: Option<&str>,
     ) -> Result<OrdinaryDocumentId, E> {
-        Ok(self
-            .t
-            .verify_with_caption(self.c, account, id, Some(name), size, caption)
-            .await?)
+        Ok(match caption {
+            Some(caption) => {
+                self.t
+                    .verify_with_caption(self.c, account, id, Some(name), size, caption)
+                    .await?
+            }
+            None => {
+                self.t
+                    .verify_owned_document(self.c, account, id, Some(name), size)
+                    .await?
+            }
+        })
     }
     async fn compare(
         &self,
@@ -180,13 +188,21 @@ impl Documents for OwnedDocuments<'_> {
         id: i32,
         name: &str,
         size: u64,
-        caption: &str,
+        caption: Option<&str>,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E> {
-        Ok(self
-            .t
-            .compare_with_caption(self.c, account, id, Some(name), size, caption, out)
-            .await?)
+        Ok(match caption {
+            Some(caption) => {
+                self.t
+                    .compare_with_caption(self.c, account, id, Some(name), size, caption, out)
+                    .await?
+            }
+            None => {
+                self.t
+                    .download_for_comparison(self.c, account, id, Some(name), size, out)
+                    .await?
+            }
+        })
     }
     async fn send(
         &self,
@@ -314,12 +330,23 @@ impl ContextState {
         row: &cat::TeleFile,
         digest: [u8; 32],
     ) -> Result<bool, E> {
+        if c.id != self.channel {
+            return Err("incorrect channel for comparison".into());
+        }
+        self.compare_existing_with(&OwnedDocuments { t, c }, row, digest)
+            .await
+    }
+    async fn compare_existing_with(
+        &self,
+        net: &impl Documents,
+        row: &cat::TeleFile,
+        digest: [u8; 32],
+    ) -> Result<bool, E> {
         let size = row.number("size");
         let key = UploadKey::new(self.account, self.channel, &row.full_path(), size, digest)?;
         let list = row.segments();
         let raw = row.0.get("segments");
-        if c.id != self.channel
-            || list.is_empty()
+        if list.is_empty()
             || list.len() > 65_536
             || row.number("messageId") != list[0].0
             || raw.is_some_and(|v| {
@@ -356,15 +383,20 @@ impl ContextState {
             };
             let id = i32::try_from(*id)?;
             if let Some(r) = trusted {
-                let actual = t
-                    .verify_owned_document(c, self.account, id, Some(&name), *n)
-                    .await?;
+                let actual = net.verify(self.account, id, &name, *n, None).await?;
+                if actual.message_id != id || actual.size != *n {
+                    return Err("unexpected stored document".into());
+                }
                 if actual.document_id != r.parts[i].document_id {
                     return Err("stored document identity changed".into());
                 }
             } else {
-                t.download_for_comparison(c, self.account, id, Some(&name), *n, &mut sink)
+                let got = net
+                    .compare(self.account, id, &name, *n, None, &mut sink)
                     .await?;
+                if got.message_id != id || got.size != *n {
+                    return Err("unexpected stored document".into());
+                }
             }
         }
         Ok(trusted.is_some()
@@ -443,7 +475,7 @@ impl ContextState {
                     o.id,
                     &document,
                     part.size,
-                    &caption,
+                    Some(&caption),
                     &mut sink,
                 )
                 .await
@@ -490,7 +522,7 @@ impl ContextState {
                     proof.message_id,
                     &document,
                     part.size,
-                    &caption,
+                    Some(&caption),
                 )
                 .await
             {

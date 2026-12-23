@@ -97,7 +97,7 @@ impl Documents for FakeNetwork {
         id: i32,
         name: &str,
         size: u64,
-        _caption: &str,
+        _caption: Option<&str>,
     ) -> Result<OrdinaryDocumentId, E> {
         let mut log = self.log.lock().unwrap();
         log.verify.push(id);
@@ -110,7 +110,7 @@ impl Documents for FakeNetwork {
         id: i32,
         name: &str,
         size: u64,
-        _caption: &str,
+        _caption: Option<&str>,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E> {
         let doc = {
@@ -563,3 +563,6 @@ async fn proof_reads_preserve_server_wait_and_verified_receipt() {
     ));
     assert!(net.log.lock().unwrap().send.is_empty());
 }
+
+#[path = "checkpoint_flow.rs"]
+mod checkpoint_flow;

@@ -1224,7 +1224,11 @@ impl App {
         }
         Ok(())
     }
-    async fn check_upload_capacity(&self, batch: &native_folder::UploadBatch) -> Result<(), E> {
+    async fn check_upload_capacity(
+        &self,
+        batch: &native_folder::UploadBatch,
+        scope: &upload_resume::ContextState,
+    ) -> Result<(), E> {
         let mut next = self.files.clone();
         next.extend_from_slice(&batch.records);
         let planned = cat::prepare_commit(&self.snapshot, &next, now())?;
@@ -1234,7 +1238,7 @@ impl App {
                 .iter()
                 .filter(|r| !r.is_dir())
                 .try_fold(0usize, |sum, r| {
-                    sum.checked_add(r.segments().len())
+                    sum.checked_add(scope.new_document_budget(r))
                         .ok_or("too many documents")
                 })?;
         let t = self.telegram.as_ref().ok_or("not connected")?;
@@ -1267,13 +1271,13 @@ impl App {
         let id = self.channel.as_ref().ok_or("no channel")?.id;
         batch.prepare(id)?;
         let total = batch.file_count();
-        self.check_upload_capacity(&batch).await?;
+        self.check_upload_capacity(&batch, scope).await?;
         let mut completed = LocalFolderImportReport::default();
         let mut attempted = 0usize;
         for checkpoint in batch.checkpoints()? {
             let result: Result<LocalFolderImportReport, E> = async {
                 self.recheck_upload_catalog().await?;
-                self.check_upload_capacity(&checkpoint).await?;
+                self.check_upload_capacity(&checkpoint, scope).await?;
                 let c = self
                     .channel
                     .as_ref()

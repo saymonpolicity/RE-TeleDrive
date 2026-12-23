@@ -59,9 +59,11 @@ fn known_wait(e: &grammers_client::InvocationError) -> Option<Duration> {
         _ => None,
     }
 }
-impl UploadAttemptError {
-    fn before_send(e: Error) -> Self {
-        let retry = match &e {
+impl Error {
+    /// Server-proven retry duration, including this session's enforced cooldown.
+    /// Unknown transport failures and unqualified FLOOD responses remain errors.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
             Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::RetryAfter(d))) => {
                 Some(*d)
             }
@@ -71,7 +73,12 @@ impl UploadAttemptError {
                 .and_then(|e| e.downcast_ref::<grammers_client::InvocationError>())
                 .and_then(known_wait),
             _ => None,
-        };
+        }
+    }
+}
+impl UploadAttemptError {
+    fn before_send(e: Error) -> Self {
+        let retry = e.retry_after();
         if let Some(d) = retry {
             Self::FloodWait(d)
         } else {
@@ -114,6 +121,7 @@ struct Comparison<'a> {
     message_id: i32,
     expected_name: Option<&'a str>,
     expected_size: u64,
+    expected_caption: Option<&'a str>,
 }
 fn comparison_channel(raw: &tl::types::Channel, channel_id: i64) -> bool {
     raw.creator
@@ -174,6 +182,26 @@ fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, siz
         && names.next().is_none()
         && name.is_none_or(|wanted| wanted == actual)
 }
+// A candidate for recovery is bound to the exact caption bytes, not merely
+// the immutable document. An edit/move can change its logical source path
+// without changing the underlying document or message IDs.
+fn comparison_message(
+    raw: &tl::types::Message,
+    name: Option<&str>,
+    size: u64,
+    caption: Option<&str>,
+) -> Option<Document> {
+    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
+        return None;
+    };
+    if !comparison_raw(raw)
+        || !comparison_doc(doc, name, size)
+        || !caption.is_none_or(|expected| expected == raw.message)
+    {
+        return None;
+    }
+    Some(Document::from_raw_media(doc.clone()))
+}
 fn comparison_identity(
     c: &StorageChannel,
     m: &Message,
@@ -181,6 +209,7 @@ fn comparison_identity(
     name: Option<&str>,
     size: u64,
     check_peer: bool,
+    caption: Option<&str>,
 ) -> Result<(Document, OrdinaryDocumentId)> {
     if !c.is_creator()
         || !c.is_private_broadcast()
@@ -201,13 +230,9 @@ fn comparison_identity(
     let tl::enums::Message::Message(raw) = &m.raw else {
         return Err(Error::Invalid("ordinary document required"));
     };
-    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
-        return Err(Error::Invalid("ordinary document required"));
-    };
-    if !comparison_raw(raw) || !comparison_doc(doc, name, size) {
-        return Err(Error::Invalid("protected or mismatched document"));
-    }
-    let d = Document::from_raw_media(doc.clone());
+    let d = comparison_message(raw, name, size, caption).ok_or(Error::Invalid(
+        "protected or mismatched document or caption",
+    ))?;
     let receipt = OrdinaryDocumentId {
         message_id: id,
         document_id: d.id(),
@@ -306,8 +331,9 @@ impl Telegram {
         let msg = self
             .send_stream(c, source, size, name, mime, caption)
             .await?;
-        let (_, receipt) = comparison_identity(c, &msg, msg.id(), Some(name), size, false)
-            .map_err(UploadAttemptError::Uncertain)?;
+        let (_, receipt) =
+            comparison_identity(c, &msg, msg.id(), Some(name), size, false, Some(caption))
+                .map_err(UploadAttemptError::Uncertain)?;
         Ok(receipt)
     }
     async fn send_stream<R: AsyncRead + Unpin>(
@@ -429,7 +455,15 @@ impl Telegram {
         let [Some(msg)] = rows.as_mut_slice() else {
             return Err(Error::Invalid("document not found"));
         };
-        comparison_identity(c, msg, w.message_id, w.expected_name, w.expected_size, true)
+        comparison_identity(
+            c,
+            msg,
+            w.message_id,
+            w.expected_name,
+            w.expected_size,
+            true,
+            w.expected_caption,
+        )
     }
     /// Lightweight read-only proof that the expected document is currently
     /// present and eligible. Errors mean not comparable, not duplicate.
@@ -446,10 +480,31 @@ impl Telegram {
             message_id,
             expected_name,
             expected_size,
+            expected_caption: None,
         };
         Ok(self.comparison_fetch(c, w).await?.1)
     }
 
+    /// Read-only proof for an unindexed ordinary recovery candidate. Bind
+    /// the current full caption as well as the ordinary document metadata.
+    pub async fn verify_with_caption(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+        caption: &str,
+    ) -> Result<OrdinaryDocumentId> {
+        let w = Comparison {
+            account_id,
+            message_id,
+            expected_name,
+            expected_size,
+            expected_caption: Some(caption),
+        };
+        Ok(self.comparison_fetch(c, w).await?.1)
+    }
     /// Read an ordinary document for an authorized duplicate comparison.
     /// Callers supply current account-bound manifest data, compare all bytes,
     /// and only accept the result after a successful final identity check.
@@ -467,13 +522,49 @@ impl Telegram {
             message_id,
             expected_name,
             expected_size,
+            expected_caption: None,
         };
+        self.download_comparison(c, w, writer).await
+    }
+
+    /// Compare an unindexed candidate while requiring its exact caption at
+    /// every fetch, including file-reference renewal and final revalidation.
+    pub async fn compare_with_caption<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+        caption: &str,
+        writer: &mut W,
+    ) -> Result<OrdinaryDocumentId> {
+        self.download_comparison(
+            c,
+            Comparison {
+                account_id,
+                message_id,
+                expected_name,
+                expected_size,
+                expected_caption: Some(caption),
+            },
+            writer,
+        )
+        .await
+    }
+
+    async fn download_comparison<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        w: Comparison<'_>,
+        writer: &mut W,
+    ) -> Result<OrdinaryDocumentId> {
         // Use the same ordered, bounded transfer implementation as a normal
         // download. For comparisons its strict reference policy is mandatory.
         let (n, receipt) = self
             .download_inner(
                 c,
-                message_id,
+                w.message_id,
                 None,
                 writer,
                 &Config::default(),
@@ -481,7 +572,7 @@ impl Telegram {
                 Some(w),
             )
             .await?;
-        if n != expected_size {
+        if n != w.expected_size {
             return Err(Error::Invalid("short comparison"));
         }
         receipt.ok_or(Error::Invalid("comparison identity missing"))
@@ -588,11 +679,12 @@ impl Telegram {
                             if version == lock.0 {
                                 let new = if let Some(w) = comparison {
                                     let (fresh, receipt) =
-                                        self.comparison_fetch(c, w).await.map_err(|_| {
-                                            PartError::Fatal(
-                                                "document comparison reference cannot be verified"
-                                                    .into(),
-                                            )
+                                        self.comparison_fetch(c, w).await.map_err(|err| {
+                                            if let Some(wait)=err.retry_after(){
+                                                PartError::RetryAfter(wait)
+                                            } else {
+                                                PartError::Fatal("document comparison reference cannot be verified".into())
+                                            }
                                         })?;
                                     if Some(receipt) != witness
                                         || !exact_same_document(&document, &fresh)
@@ -913,6 +1005,52 @@ mod tests {
             ..d.clone()
         });
         assert!(!exact_same_document(&original, &replaced));
+    }
+    #[test]
+    fn unindexed_recovery_requires_exact_caption_even_for_identical_document() {
+        let old = "teledrive_file:{\"folder\":\"/before\"}";
+        let new = "teledrive_file:{\"folder\":\"/after\"}";
+        let mut original = message_fixture();
+        original.message = old.into();
+        let a = comparison_message(&original, Some("x.txt"), 3, Some(old)).unwrap();
+        let mut moved = original.clone();
+        moved.message = new.into();
+        let b = comparison_message(&moved, Some("x.txt"), 3, None).unwrap();
+        assert!(exact_same_document(&a, &b));
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(old)).is_none());
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(new)).is_some());
+        // Even a whitespace-only caption change is not the same recovery witness.
+        moved.message = format!("{old} ");
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(old)).is_none());
+    }
+
+    #[test]
+    fn error_retry_after_exposes_server_wait_and_active_transfer_cooldown() {
+        assert_eq!(
+            Error::Protocol(rpc(420, "FLOOD_WAIT", Some(31))).retry_after(),
+            Some(Duration::from_secs(31))
+        );
+        assert_eq!(
+            Error::Io(std::io::Error::other(rpc(420, "FLOOD_WAIT", Some(37)))).retry_after(),
+            Some(Duration::from_secs(37))
+        );
+        assert_eq!(
+            Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::RetryAfter(
+                Duration::from_secs(10)
+            )))
+            .retry_after(),
+            Some(Duration::from_secs(10))
+        );
+        assert!(
+            Error::Protocol(rpc(420, "FLOOD_WAIT", None))
+                .retry_after()
+                .is_none()
+        );
+        assert!(
+            Error::Protocol(rpc(403, "CHANNEL_PRIVATE", None))
+                .retry_after()
+                .is_none()
+        );
     }
     #[test]
     fn upload_attempt_marks_only_definite_rejections_as_retriable() {

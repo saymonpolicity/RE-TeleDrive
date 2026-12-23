@@ -79,6 +79,11 @@ fn candidate(m: &StorageMessage) -> Option<(String, Orphan)> {
     }
     let path = cat::join_path(folder, name);
     let exact_single = data.as_object().is_some_and(|obj| obj.len() == 1)
+        // If one 255-byte component (up to 510 UTF-16 units after JSON
+        // escaping) could have overflowed the caption, an ancestor may have
+        // been recorded instead of the real folder. Never adopt on that basis.
+        && text.encode_utf16().count()<=1024-511
+        && text==m.text
         && text.starts_with("teledrive_file:")
         && f.name == name
         && m.id > 0
@@ -131,6 +136,7 @@ trait Documents: Sync {
         id: i32,
         name: &str,
         size: u64,
+        caption: &str,
     ) -> Result<OrdinaryDocumentId, E>;
     async fn compare(
         &self,
@@ -138,6 +144,7 @@ trait Documents: Sync {
         id: i32,
         name: &str,
         size: u64,
+        caption: &str,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E>;
     async fn send(
@@ -160,10 +167,11 @@ impl Documents for OwnedDocuments<'_> {
         id: i32,
         name: &str,
         size: u64,
+        caption: &str,
     ) -> Result<OrdinaryDocumentId, E> {
         Ok(self
             .t
-            .verify_owned_document(self.c, account, id, Some(name), size)
+            .verify_with_caption(self.c, account, id, Some(name), size, caption)
             .await?)
     }
     async fn compare(
@@ -172,11 +180,12 @@ impl Documents for OwnedDocuments<'_> {
         id: i32,
         name: &str,
         size: u64,
+        caption: &str,
         out: &mut HashSink,
     ) -> Result<OrdinaryDocumentId, E> {
         Ok(self
             .t
-            .download_for_comparison(self.c, account, id, Some(name), size, out)
+            .compare_with_caption(self.c, account, id, Some(name), size, caption, out)
             .await?)
     }
     async fn send(
@@ -192,7 +201,51 @@ impl Documents for OwnedDocuments<'_> {
             .await
     }
 }
+fn known_wait(e: &E) -> Option<LocalFolderImportError> {
+    if let Some(LocalFolderImportError::Wait { seconds }) =
+        e.downcast_ref::<LocalFolderImportError>()
+    {
+        return Some(LocalFolderImportError::Wait { seconds: *seconds });
+    }
+    e.downcast_ref::<re_teledrive_telegram::Error>()?
+        .retry_after()
+        .map(|d| LocalFolderImportError::Wait {
+            seconds: d.as_secs(),
+        })
+}
+fn caption_key(caption: &str, name: &str) -> Option<String> {
+    let (_, encoded) = caption.split_once(':')?;
+    let object: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let path = cat::join_path(object.get("folder")?.as_str()?, name);
+    Some(native_folder::portable_path_key(&path))
+}
 impl ContextState {
+    /// Known single-document candidates cannot cause a new message: they
+    /// must either pass proof and reuse the ID or be reported unresolved.
+    pub(super) fn new_document_budget(&self, row: &cat::TeleFile) -> usize {
+        let n = row.segments().len();
+        if n != 1 {
+            return n;
+        }
+        let full = native_folder::portable_path_key(&row.full_path());
+        if self.orphans.get(&full).is_some_and(|v| !v.is_empty()) {
+            return 0;
+        }
+        let p = native_folder::Part {
+            index: 0,
+            count: 1,
+            offset: 0,
+            size: row.number("size"),
+        };
+        let (_, caption) = p.wire_labels(row);
+        if caption_key(&caption, row.name())
+            .is_some_and(|k| k != full && self.orphans.get(&k).is_some_and(|v| !v.is_empty()))
+        {
+            0
+        } else {
+            1
+        }
+    }
     pub(super) async fn open(a: &App) -> Result<Self, E> {
         if !a.can_native_upload() {
             return Err("verified catalog required".into());
@@ -354,7 +407,17 @@ impl ContextState {
         }
         let (tag_name, caption) = part.wire_labels(row);
         let document = tag_name;
-        let orphan_rows = self.orphans.get(&native_folder::portable_path_key(&full));
+        let full_key = native_folder::portable_path_key(&full);
+        let wire_key = caption_key(&caption, row.name()).ok_or("unverifiable native caption")?;
+        if wire_key != full_key
+            && self.orphans.get(&wire_key).is_some_and(|rows| {
+                rows.iter()
+                    .any(|o| !receipt.is_some_and(|r| r.parts.iter().any(|p| p.message_id == o.id)))
+            })
+        {
+            return Ok(None);
+        }
+        let orphan_rows = self.orphans.get(&full_key);
         if let Some(rows) = orphan_rows
             && !rows
                 .iter()
@@ -374,11 +437,24 @@ impl ContextState {
             // no transfer of plaintext into an encrypted vault. Download verifies
             // account, channel, immutable ID, file size, eligibility and source name.
             let mut sink = HashSink::default();
-            let Ok(proof) = net
-                .compare(self.account, o.id, &document, part.size, &mut sink)
+            let proof = match net
+                .compare(
+                    self.account,
+                    o.id,
+                    &document,
+                    part.size,
+                    &caption,
+                    &mut sink,
+                )
                 .await
-            else {
-                return Ok(None);
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(w) = known_wait(&e) {
+                        return Err(w.into());
+                    }
+                    return Ok(None);
+                }
             };
             if proof.message_id != o.id || proof.size != part.size || proof.document_id == 0 {
                 return Ok(None);
@@ -408,11 +484,23 @@ impl ContextState {
             {
                 return Ok(None);
             }
-            let Ok(actual) = net
-                .verify(self.account, proof.message_id, &document, part.size)
+            let actual = match net
+                .verify(
+                    self.account,
+                    proof.message_id,
+                    &document,
+                    part.size,
+                    &caption,
+                )
                 .await
-            else {
-                return Ok(None);
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(w) = known_wait(&e) {
+                        return Err(w.into());
+                    }
+                    return Ok(None);
+                }
             };
             if actual.message_id != proof.message_id || actual.size != part.size {
                 return Ok(None);
@@ -515,9 +603,18 @@ impl App {
             match actual {
                 Ok(true) => plan.report.duplicates += 1,
                 Ok(false) => plan.report.conflicts += 1,
-                Err(_) => plan.report.unverified += 1,
+                Err(e) => {
+                    if let Some(w) = known_wait(&e) {
+                        return Err(w.into());
+                    }
+                    plan.report.unverified += 1;
+                }
             }
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "upload_resume_flow_tests.rs"]
+mod resume_flow_tests;

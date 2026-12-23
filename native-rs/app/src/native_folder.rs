@@ -104,6 +104,26 @@ pub enum LocalFolderImportError {
     /// Telegram may have accepted files before the catalog was confirmed.
     RemoteUnverified,
     TransferNotSent,
+    TransportDetail {
+        diagnostic: &'static str,
+        reason: Box<LocalFolderImportError>,
+    },
+    SourceUnavailable,
+    ReceiptUnavailable,
+    WaitElapsed {
+        seconds: u64,
+    },
+    /// Complete local receipts, but publication is deferred or not confirmed.
+    PendingIndex {
+        files: usize,
+        reason: Box<LocalFolderImportError>,
+        index_unverified: bool,
+    },
+    AtFile {
+        number: usize,
+        total: usize,
+        reason: Box<LocalFolderImportError>,
+    },
     Wait {
         seconds: u64,
     },
@@ -137,6 +157,39 @@ impl std::fmt::Display for LocalFolderImportError {
                     f,
                     "Confirmed in the catalog: {files} files, {folders} folders. {reason}"
                 );
+            }
+            Self::WaitElapsed { seconds } => {
+                return write!(
+                    f,
+                    "Telegram paused the upload for {seconds}s; the wait has elapsed"
+                );
+            }
+            Self::PendingIndex {
+                files,
+                reason,
+                index_unverified,
+            } => {
+                return write!(
+                    f,
+                    "{files} files have upload receipts but catalog publication {}. {reason}",
+                    if *index_unverified {
+                        "could not be confirmed"
+                    } else {
+                        "is deferred"
+                    }
+                );
+            }
+            Self::AtFile {
+                number,
+                total,
+                reason,
+            } => return write!(f, "File {number}/{total}: {reason}"),
+            Self::TransportDetail { diagnostic, reason } => {
+                return write!(f, "{diagnostic}: {reason}");
+            }
+            Self::SourceUnavailable => "could not read or stage that selected file",
+            Self::ReceiptUnavailable => {
+                "could not update the local transfer journal; no automatic resend"
             }
             Self::TransferNotSent => "the document was not sent; the transfer stopped",
             Self::LocalCatalogCapacity => "the local catalog would exceed its stable storage limit",
@@ -716,6 +769,70 @@ pub(crate) struct UploadBatch {
     directory: std::path::PathBuf,
 }
 
+/// Only complete logical rows can reach the publisher. A stopped multipart
+/// upload may have individual part receipts but never contributes a catalog row.
+pub(crate) struct CheckpointDelivery {
+    pub added: Vec<cat::TeleFile>,
+    pub skipped: usize,
+    pub stop: Option<LocalFolderImportError>,
+    pub visited: usize,
+}
+
+pub enum FolderProgress {
+    File {
+        number: usize,
+        total: usize,
+        part: u64,
+        parts: u64,
+    },
+    WaitToIndex {
+        seconds: u64,
+        files: usize,
+    },
+}
+
+impl CheckpointDelivery {
+    /// Never resend payloads here. A short, server-provided wait may delay a
+    /// catalog-only commit; a lengthy wait is returned to the user immediately.
+    pub(crate) async fn finish(
+        mut self,
+        mut wait: impl AsyncFnMut(u64, usize),
+        mut publish: impl AsyncFnMut(&[cat::TeleFile]) -> Result<(), E>,
+    ) -> (Vec<cat::TeleFile>, Option<LocalFolderImportError>) {
+        let files = self.added.iter().filter(|r| !r.is_dir()).count();
+        if self.added.is_empty() {
+            return (Vec::new(), self.stop);
+        }
+        if let Some(LocalFolderImportError::Wait { seconds }) = self.stop {
+            if seconds > 60 {
+                return (
+                    Vec::new(),
+                    Some(LocalFolderImportError::PendingIndex {
+                        files,
+                        reason: Box::new(LocalFolderImportError::Wait { seconds }),
+                        index_unverified: false,
+                    }),
+                );
+            }
+            wait(seconds, files).await;
+            self.stop = Some(LocalFolderImportError::WaitElapsed { seconds });
+        }
+        if publish(&self.added).await.is_err() {
+            // Never claim a successful commit after a lost catalog response.
+            let error = LocalFolderImportError::PendingIndex {
+                files,
+                reason: Box::new(
+                    self.stop
+                        .unwrap_or(LocalFolderImportError::PublicationUnverified),
+                ),
+                index_unverified: true,
+            };
+            return (Vec::new(), Some(error));
+        }
+        (self.added, self.stop)
+    }
+}
+
 impl UploadBatch {
     pub(crate) fn file_count(&self) -> usize {
         self.payloads.len()
@@ -830,64 +947,93 @@ impl UploadBatch {
             .await?
             .0)
     }
+    #[cfg(test)]
     pub(crate) async fn send_checked(
         self,
         chunk: u64,
-        mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part, [u8; 32]) -> Result<Option<i32>, E>,
+        upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part, [u8; 32]) -> Result<Option<i32>, E>,
     ) -> Result<(Vec<cat::TeleFile>, usize), E> {
+        let delivery = self.send_prefix(chunk, upload).await;
+        if let Some(stop) = delivery.stop {
+            return Err(stop.into());
+        }
+        Ok((delivery.added, delivery.skipped))
+    }
+    pub(crate) async fn send_prefix(
+        self,
+        chunk: u64,
+        mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part, [u8; 32]) -> Result<Option<i32>, E>,
+    ) -> CheckpointDelivery {
         let mut seen = HashSet::new();
         let mut kept = Vec::with_capacity(self.records.len());
         let mut src = self.payloads.into_iter();
         let mut skipped = 0;
-        'rows: for mut row in self.records {
-            if !row.is_dir() {
-                let p = src
-                    .next()
-                    .filter(|p| p.id == row.id())
-                    .ok_or("invalid payload order")?;
-                let bytes = row.number("size");
-                let count = segment_count(bytes, chunk)?;
-                let (_, file, digest) = stage_payload(p, &self.directory).await?;
-                let mut segments = Vec::new();
-                for index in 0..count {
-                    let offset = index * chunk;
-                    let size = (bytes - offset).min(chunk);
-                    let Some(id) = upload(
-                        &row,
-                        file.as_ref(),
-                        Part {
-                            index,
-                            count,
-                            offset,
-                            size,
-                        },
-                        digest,
-                    )
-                    .await?
-                    else {
-                        skipped += 1;
-                        continue 'rows;
-                    };
-                    if id <= 0 || !seen.insert(id) {
-                        return Err("unconfirmed or duplicate Telegram message".into());
-                    }
-                    if index == 0 {
-                        row.set("messageId", id);
+        let mut visited = 0;
+        let result: Result<(), E> = async {
+            'rows: for mut row in self.records {
+                if !row.is_dir() {
+                    visited += 1;
+                    let p = src
+                        .next()
+                        .filter(|p| p.id == row.id())
+                        .ok_or("invalid payload order")?;
+                    let bytes = row.number("size");
+                    let count = segment_count(bytes, chunk)?;
+                    let (_, file, digest) = stage_payload(p, &self.directory)
+                        .await
+                        .map_err(|_| LocalFolderImportError::SourceUnavailable)?;
+                    let mut segments = Vec::new();
+                    for index in 0..count {
+                        let offset = index * chunk;
+                        let size = (bytes - offset).min(chunk);
+                        let Some(id) = upload(
+                            &row,
+                            file.as_ref(),
+                            Part {
+                                index,
+                                count,
+                                offset,
+                                size,
+                            },
+                            digest,
+                        )
+                        .await?
+                        else {
+                            skipped += 1;
+                            continue 'rows;
+                        };
+                        if id <= 0 || !seen.insert(id) {
+                            return Err("unconfirmed or duplicate Telegram message".into());
+                        }
+                        if index == 0 {
+                            row.set("messageId", id);
+                        }
+                        if count > 1 {
+                            segments.push(serde_json::json!({"messageId":id,"size":size}));
+                        }
                     }
                     if count > 1 {
-                        segments.push(serde_json::json!({"messageId":id,"size":size}));
+                        row.set("segments", segments);
                     }
                 }
-                if count > 1 {
-                    row.set("segments", segments);
-                }
+                kept.push(row);
             }
-            kept.push(row);
+            if src.next().is_some() {
+                return Err("unexpected source".into());
+            }
+            Ok(())
         }
-        if src.next().is_some() {
-            return Err("unexpected source".into());
+        .await;
+        CheckpointDelivery {
+            added: kept,
+            skipped,
+            visited,
+            stop: result.err().map(|e| {
+                e.downcast::<LocalFolderImportError>()
+                    .map(|e| *e)
+                    .unwrap_or(LocalFolderImportError::RemoteUnverified)
+            }),
         }
-        Ok((kept, skipped))
     }
 }
 

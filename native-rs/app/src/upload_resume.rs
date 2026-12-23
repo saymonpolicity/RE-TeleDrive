@@ -217,6 +217,12 @@ impl Documents for OwnedDocuments<'_> {
             .await
     }
 }
+/// A remaining subsecond cooldown must never become permission to retry now.
+fn wait_seconds(d: std::time::Duration) -> u64 {
+    d.as_secs()
+        .saturating_add(u64::from(d.subsec_nanos() != 0))
+        .max(1)
+}
 fn known_wait(e: &E) -> Option<LocalFolderImportError> {
     if let Some(LocalFolderImportError::Wait { seconds }) =
         e.downcast_ref::<LocalFolderImportError>()
@@ -226,8 +232,18 @@ fn known_wait(e: &E) -> Option<LocalFolderImportError> {
     e.downcast_ref::<re_teledrive_telegram::Error>()?
         .retry_after()
         .map(|d| LocalFolderImportError::Wait {
-            seconds: d.as_secs(),
+            seconds: wait_seconds(d),
         })
+}
+fn transport_detail(error: &re_teledrive_telegram::Error, reason: LocalFolderImportError) -> E {
+    match error.upload_diagnostic() {
+        Some(diagnostic) => LocalFolderImportError::TransportDetail {
+            diagnostic,
+            reason: Box::new(reason),
+        }
+        .into(),
+        None => reason.into(),
+    }
 }
 fn caption_key(caption: &str, name: &str) -> Option<String> {
     let (_, encoded) = caption.split_once(':')?;
@@ -500,9 +516,12 @@ impl ContextState {
             }
             // Make a verified-byte receipt for interrupted catalog publication. No
             // message was sent; a crash before ack fails conservatively on next run.
-            self.journal.begin(&key, 0, 1, part.size)?;
             self.journal
-                .ack(&key, proof.message_id, proof.document_id)?;
+                .begin(&key, 0, 1, part.size)
+                .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+            self.journal
+                .ack(&key, proof.message_id, proof.document_id)
+                .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
             self.recovered += 1;
             return Ok(Some(proof.message_id));
         }
@@ -545,10 +564,15 @@ impl ContextState {
             }
             return Ok(Some(proof.message_id));
         }
-        let mut f = tokio::fs::File::open(path).await?;
-        f.seek(std::io::SeekFrom::Start(part.offset)).await?;
+        let mut f = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| LocalFolderImportError::SourceUnavailable)?;
+        f.seek(std::io::SeekFrom::Start(part.offset))
+            .await
+            .map_err(|_| LocalFolderImportError::SourceUnavailable)?;
         self.journal
-            .begin(&key, part.index, part.count, part.size)?;
+            .begin(&key, part.index, part.count, part.size)
+            .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
         match net
             .send(
                 f.take(part.size),
@@ -565,23 +589,31 @@ impl ContextState {
                 }
                 self.journal
                     .ack(&key, r.message_id, r.document_id)
-                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
+                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
                 Ok(Some(r.message_id))
             }
-            Err(UploadAttemptError::NotSent(_)) => {
-                self.journal.not_sent(&key)?;
-                Err(LocalFolderImportError::TransferNotSent.into())
+            Err(UploadAttemptError::NotSent(error)) => {
+                self.journal
+                    .not_sent(&key)
+                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+                Err(transport_detail(
+                    &error,
+                    LocalFolderImportError::TransferNotSent,
+                ))
             }
             Err(UploadAttemptError::FloodWait(d)) => {
-                self.journal.not_sent(&key)?;
+                self.journal
+                    .not_sent(&key)
+                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
                 Err(LocalFolderImportError::Wait {
-                    seconds: d.as_secs(),
+                    seconds: wait_seconds(d),
                 }
                 .into())
             }
-            Err(UploadAttemptError::Uncertain(_)) => {
-                Err(LocalFolderImportError::RemoteUnverified.into())
-            }
+            Err(UploadAttemptError::Uncertain(error)) => Err(transport_detail(
+                &error,
+                LocalFolderImportError::RemoteUnverified,
+            )),
         }
     }
     pub(super) fn conflicts(&self) -> usize {

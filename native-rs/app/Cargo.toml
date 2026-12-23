@@ -10,6 +10,7 @@ native-proxy = ["re-teledrive-telegram/native-proxy"]
 native-thumbnails = ["dep:image"]
 
 [dependencies]
+sha2 = "0.10"
 axum = "0.8"
 tower-http = { version = "0.6", features = ["fs","set-header","limit"] }
 tokio = { version = "1", features = ["macros","rt-multi-thread","net","sync","fs","io-util","signal","time"] }

@@ -9,7 +9,7 @@ pub use channel::{
     ChannelTarget, DriveCreateOutcome, DriveCreation, StorageChannel, StorageMessage,
     matches_storage_title, parse_channel_target,
 };
-pub use files::{RemoteFile, validate_range};
+pub use files::{OrdinaryDocumentId, RemoteFile, UploadAttemptError, validate_range};
 pub use re_teledrive_transfer::{Config as DownloadConfig, Control as DownloadControl};
 pub use session::{AccountIdentity, LoginState, QrState, Telegram, prepare_session_directory};
 mod self_avatar;

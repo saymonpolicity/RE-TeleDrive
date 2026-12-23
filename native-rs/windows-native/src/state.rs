@@ -791,6 +791,7 @@ impl Snapshot {
             thumbnails: ThumbnailCatalog::default(),
             desktop: DesktopPrefs::default(),
             transfer_notice: None,
+            transfers: TransferPanelState::default(),
             auth: Auth::Starting,
             login_issue: None,
             login_attempt: 0,

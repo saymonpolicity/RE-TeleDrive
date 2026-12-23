@@ -2978,6 +2978,7 @@ async fn io_action(
                 Ok(summary)
             }
         }
+        Action::ClearTransfers => Ok(String::new()),
         Action::DownloadSelection { ids, path } => {
             permits(m, "download")?;
             selected(m, &ids)?;

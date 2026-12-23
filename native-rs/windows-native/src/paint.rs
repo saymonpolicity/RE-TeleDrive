@@ -952,6 +952,10 @@ impl Layout {
             Hit::Bread(_) => self.path_band(),
             Hit::SelectionBar => self.selection?.bounds,
             Hit::Bulk(action) => self.selection?.button(action)?,
+            Hit::TransferToggle => self.transfer_panel?.toggle,
+            Hit::TransferClose => self.transfer_panel?.close,
+            Hit::TransferHeader => self.transfer_panel?.header,
+            Hit::TransferPanel => self.transfer_panel?.bounds,
 
             Hit::Cell(i) | Hit::Check(i) if i < self.row_count => self.cell(i),
             Hit::Cell(_) | Hit::Check(_) => return None,

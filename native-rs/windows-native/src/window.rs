@@ -2202,7 +2202,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_PAINT if a.privacy_since.is_some() => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
-            if !dc.is_null() {
+            if !dc.is_null() && IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
                 let mut rc = RECT::default();
                 if GetClientRect(h, &mut rc) != 0 {
                     let l = a.layout(h);
@@ -2324,21 +2324,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 GetClientRect(h, &mut bounds);
                 let client = Rect::from_win(bounds);
                 let output = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) as usize;
-                if !data.settings_back_buffer.borrow_mut().paint(
-                    dc,
-                    client,
-                    output,
-                    sample.is_some() || a.settings_scroll_pending(),
-                    |buffer| {
-                        settings_paint = a.paint_settings_frame(
-                            h,
-                            buffer,
-                            sample,
-                            Some(Rect::from_win(ps.rcPaint)),
-                        );
-                        settings_paint.0
-                    },
-                ) {
+                if !data.settings_back_buffer.try_borrow_mut().is_ok_and(|mut buf| {
+                    buf.paint(
+                        dc,
+                        client,
+                        output,
+                        sample.is_some() || a.settings_scroll_pending(),
+                        |buffer| {
+                            settings_paint = a.paint_settings_frame(
+                                h,
+                                buffer,
+                                sample,
+                                Some(Rect::from_win(ps.rcPaint)),
+                            );
+                            settings_paint.0
+                        },
+                    )
+                }) {
                     // Resource exhaustion must not expose an intermediate
                     // clear/alpha overlay on a visible window.
                     settings_paint = a.paint_settings_frame(h, dc, None, None);
@@ -2448,7 +2450,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 0;
             }
-            data.settings_back_buffer.borrow_mut().clear();
+            if let Ok(mut buf) = data.settings_back_buffer.try_borrow_mut() {
+                buf.clear();
+            }
             let measuring_drive = a.smoke_drive_scroll.measuring();
             if !dc.is_null() {
                 let layout = a.layout(h);
@@ -3888,7 +3892,9 @@ pub fn run(
                 frame_clock::Wake::ActivateWindow => {
                     if IsWindow(win) != 0 {
                         let reopen = {
-                            let mut state = data.state.borrow_mut();
+                            let Ok(mut state) = data.state.try_borrow_mut() else {
+                                continue;
+                            };
                             if state.closing {
                                 false
                             } else {
@@ -4017,7 +4023,9 @@ pub fn run(
                 }
             }
         }
-        let s = data.state.borrow();
+        let Ok(s) = data.state.try_borrow() else {
+            return Ok(());
+        };
         if s.brand_startup_pending || s.welcome_probe_pending || s.login_probe_pending {
             return Err(
                 "The real startup/brand/welcome fixture closed before producing evidence.".into(),

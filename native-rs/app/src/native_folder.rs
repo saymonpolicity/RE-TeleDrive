@@ -87,6 +87,8 @@ pub struct LocalFolderImportReport {
     /// The Telegram queue cannot send empty documents. Offline imports retain them.
     pub skipped_empty: usize,
     pub duplicates: usize,
+    /// Newly cataloged files whose bytes were all already present and verified.
+    pub recovered: usize,
     pub conflicts: usize,
     pub unverified: usize,
     pub reused_folders: usize,
@@ -217,7 +219,7 @@ impl ExistingCheck {
 /// Conservative portable key: two spellings which compare equal when
 /// uppercased cannot be added as separate Windows-facing names. Normalize
 /// again in case the uppercase mapping introduced a decomposed sequence.
-fn portable_path_key(path: &str) -> String {
+pub(crate) fn portable_path_key(path: &str) -> String {
     cat::normalize_path(&cat::normalize_path(path).to_uppercase())
 }
 
@@ -1343,6 +1345,7 @@ mod tests {
             report,
             LocalFolderImportReport {
                 duplicates: 0,
+                recovered: 0,
                 conflicts: 0,
                 unverified: 0,
                 reused_folders: 0,
@@ -1407,6 +1410,7 @@ mod tests {
             report,
             LocalFolderImportReport {
                 duplicates: 0,
+                recovered: 0,
                 conflicts: 0,
                 unverified: 0,
                 reused_folders: 0,

@@ -1152,6 +1152,12 @@ impl App {
         if let Some(scope) = scope.as_mut() {
             let (batch, _) = plan.stage_remote(&self.profile).await?;
             let outcome = self.publish_upload(batch, scope, |_, _, _, _| {}).await?;
+            if outcome.recovered != 0 {
+                return Ok(json!({"ok":true,"recovered":true,"id":id,"size":expected}));
+            }
+            if outcome.conflicts != 0 {
+                return Ok(json!({"ok":true,"conflict":true,"size":expected}));
+            }
             if outcome.unverified != 0 {
                 return Ok(json!({"ok":true,"unverified":true,"size":expected}));
             }
@@ -1201,6 +1207,8 @@ impl App {
         report.files = result.files;
         report.folders = result.folders;
         report.bytes = result.bytes;
+        report.recovered = result.recovered;
+        report.conflicts += result.conflicts;
         report.unverified += result.unverified;
         Ok(report)
     }
@@ -1276,6 +1284,8 @@ impl App {
                     return Err(LocalFolderImportError::RemoteUnverified.into());
                 }
                 self.loaded = false;
+                let before = scope.recovered();
+                let before_conflicts = scope.conflicts();
                 let (added, skipped) = checkpoint
                     .send_checked(
                         native_folder::DOCUMENT_BYTES,
@@ -1289,7 +1299,9 @@ impl App {
                     )
                     .await?;
                 let mut counts = LocalFolderImportReport {
-                    unverified: skipped,
+                    unverified: skipped - (scope.conflicts() - before_conflicts),
+                    conflicts: scope.conflicts() - before_conflicts,
+                    recovered: scope.recovered() - before,
                     ..Default::default()
                 };
                 if added.is_empty() {
@@ -1334,6 +1346,8 @@ impl App {
                     completed.files += c.files;
                     completed.folders += c.folders;
                     completed.unverified += c.unverified;
+                    completed.recovered += c.recovered;
+                    completed.conflicts += c.conflicts;
                     completed.bytes = completed
                         .bytes
                         .checked_add(c.bytes)

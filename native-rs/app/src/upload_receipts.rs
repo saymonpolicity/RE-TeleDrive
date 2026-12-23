@@ -42,7 +42,8 @@ pub(crate) struct UploadKey {
 
 impl UploadKey {
     /// Constructs an ordinary full (not directory-only) catalog path key.
-    /// Uses the native portable path equivalence for case/Unicode spelling.
+    /// Requires exact canonical spelling for receipt reuse. Portable-equivalent spellings
+    /// are considered occupied, not interchangeable.
     pub(crate) fn new(
         account: i64,
         channel: i64,
@@ -70,14 +71,14 @@ impl UploadKey {
         {
             return Err(invalid());
         }
-        let path = cat::normalize_path(&canonical.to_uppercase());
-        if path.len() > 8192 || cat::within(&path, "/TELEDRIVE BACKUPS") {
+        let folded = cat::normalize_path(&canonical.to_uppercase());
+        if folded.len() > 8192 || cat::within(&folded, "/TELEDRIVE BACKUPS") {
             return Err(invalid());
         }
         Ok(Self {
             account,
             channel,
-            path,
+            path: canonical,
             size,
             sha256,
         })
@@ -369,7 +370,11 @@ impl Journal {
         if self.poisoned {
             return true;
         }
-        let target = (key.account, key.channel, key.path.clone());
+        let target = (
+            key.account,
+            key.channel,
+            re_teledrive_catalog::normalize_path(&key.path.to_uppercase()),
+        );
         let here = usize::from(self.state.entries.contains_key(key));
         self.state.targets.get(&target).is_some_and(|n| *n > here)
     }
@@ -549,7 +554,11 @@ impl State {
                 if !self.entries.contains_key(key) {
                     *self
                         .targets
-                        .entry((key.account, key.channel, key.path.clone()))
+                        .entry((
+                            key.account,
+                            key.channel,
+                            re_teledrive_catalog::normalize_path(&key.path.to_uppercase()),
+                        ))
                         .or_default() += 1;
                 }
                 self.entries.entry(key.clone()).or_default().pending = Some(part);
@@ -559,7 +568,11 @@ impl State {
                 progress.pending = None;
                 if progress.parts.is_empty() {
                     self.entries.remove(key);
-                    let target = (key.account, key.channel, key.path.clone());
+                    let target = (
+                        key.account,
+                        key.channel,
+                        re_teledrive_catalog::normalize_path(&key.path.to_uppercase()),
+                    );
                     let count = self.targets.get_mut(&target).expect("validated target");
                     *count -= 1;
                     if *count == 0 {
@@ -647,11 +660,8 @@ mod tests {
             assert!(j.lookup(&other).is_none());
         }
         assert!(j.has_other_receipt(&key("/album/PHOTO.PNG", 8, 9)));
-        assert!(
-            j.lookup(&key("/album/PHOTO.PNG", 8, 7))
-                .unwrap()
-                .is_complete()
-        );
+        assert!(j.lookup(&key("/album/PHOTO.PNG", 8, 7)).is_none());
+        assert!(j.has_other_receipt(&key("/album/PHOTO.PNG", 8, 7)));
     }
 
     #[test]

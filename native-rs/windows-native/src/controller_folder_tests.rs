@@ -753,3 +753,114 @@ fn synthetic_live_folder_capabilities_and_known_rejections_do_not_turn_off_verif
     assert!(error.contains("подтвердить") && !error.contains("synthetic"));
     assert!(!model.frame.catalog_loaded);
 }
+
+#[test]
+fn verified_upload_status_counts_noop_conflicts_and_unknowns_separately() {
+    use crate::state::{Language, Model};
+    let mut counts = super::UploadCounts::default();
+    for value in [
+        serde_json::json!({"ok":true,"id":"id"}),
+        serde_json::json!({"id":"legacy"}),
+        serde_json::json!({"ok":true,"recovered":true,"id":"recovered"}),
+        serde_json::json!({"ok":true,"duplicate":true}),
+        serde_json::json!({"ok":true,"conflict":true}),
+        serde_json::json!({"ok":true,"unverified":true}),
+    ] {
+        assert!(counts.observe(&value));
+    }
+    assert!(!counts.observe(&serde_json::json!({"ok":true})));
+    assert!(!counts.observe(&serde_json::json!({"ok":true,"recovered":true})));
+    assert!(!counts.observe(&serde_json::json!({"ok":true,"duplicate":true,"id":"unexpected"})));
+    assert_eq!(
+        (
+            counts.uploaded,
+            counts.recovered,
+            counts.duplicates,
+            counts.conflicts,
+            counts.unverified
+        ),
+        (2, 1, 1, 1, 4)
+    );
+    let msg = counts.status(Language::Russian);
+    assert!(
+        msg.contains("Файлов загружено: 2")
+            && msg.contains("Восстановлено без повторной отправки: 1")
+            && msg.contains("Дубликатов пропущено: 1")
+            && msg.contains("Конфликтов (без замены): 1")
+            && msg.contains("Не подтверждено: 4")
+    );
+    let mut model = Model::new(Mode::TelegramWritable);
+    model.frame.language = Language::Russian;
+    let error = re_teledrive::native_session::LocalFolderImportError::Partial {
+        files: 32,
+        folders: 2,
+        reason: "Telegram requested a wait".into(),
+    };
+    let status = super::upload_error(&mut model, &error);
+    assert!(status.contains("32") && status.contains("2") && !status.contains("Ничего не"));
+}
+#[test]
+fn all_view_projects_2107_mixed_files_and_two_subfolders_without_truncation() {
+    use crate::state::{Language, Model};
+    use re_teledrive_catalog::{
+        DateRange, FileCategory, SearchFilters, SizeRange, TeleFile, ViewSort, folder_record,
+    };
+    let mut files = vec![
+        folder_record("/", "Package", "local", 1),
+        folder_record("/Package", "one", "local", 1),
+        folder_record("/Package/one", "two", "local", 1),
+    ];
+    let total = 12_365_586_432u64;
+    let count = 2107usize;
+    let types = [
+        ("jpg", "image/jpeg"),
+        ("pdf", "application/pdf"),
+        ("zip", "application/zip"),
+        ("mp4", "video/mp4"),
+        ("mp3", "audio/mpeg"),
+        ("bin", "application/octet-stream"),
+    ];
+    for i in 0..count {
+        let (extension, mime) = types[i % types.len()];
+        files.push(serde_json::from_value::<TeleFile>(serde_json::json!({
+            "id":format!("fixture-file-{i}"),"name":format!("item-{i:04}.{extension}"),"mime":mime,
+            "size":total/count as u64 + u64::from((i as u64)<total%count as u64),
+            "uploadedAt":1,"folderPath":"/Package","channelId":"local","messageId":0
+        })).unwrap());
+    }
+    let mut m = Model::new(Mode::Offline);
+    m.frame.language = Language::English;
+    m.frame.scope = Scope::Drive;
+    m.frame.catalog_loaded = true;
+    m.visit("/Package");
+    m.frame.sort = ViewSort::NameDesc;
+    m.frame.category = Some(FileCategory::Images);
+    m.project(&files, 1).unwrap();
+    assert!(m.frame.rows.len() < count);
+    m.frame.filters = SearchFilters {
+        date: DateRange::Week,
+        size: SizeRange::Large,
+    };
+    let mut status = String::new();
+    super::reveal_upload(&mut m, &mut status);
+    assert!(status.contains("All"));
+    assert_eq!(m.frame.scope, Scope::Drive);
+    assert_eq!(m.frame.path(), "/Package");
+    assert!(matches!(m.frame.sort, ViewSort::NameDesc));
+    m.project(&files, 1).unwrap();
+    assert_eq!(m.frame.rows.iter().filter(|r| !r.is_dir).count(), count);
+    assert_eq!(m.frame.rows.iter().filter(|r| r.is_dir).count(), 1);
+    assert_eq!(
+        m.frame
+            .rows
+            .iter()
+            .filter(|r| !r.is_dir)
+            .map(|r| r.size)
+            .sum::<u64>(),
+        total
+    );
+    m.visit("/Package/one");
+    m.project(&files, 1).unwrap();
+    assert_eq!(m.frame.rows.len(), 1);
+    assert_eq!(m.frame.rows[0].name, "two");
+}

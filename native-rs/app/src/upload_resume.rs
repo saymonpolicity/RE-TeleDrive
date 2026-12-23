@@ -39,14 +39,26 @@ use super::{
     upload_receipts::{Journal, UploadKey},
 };
 use re_teledrive_catalog as cat;
-use re_teledrive_telegram::{StorageChannel, StorageMessage, Telegram, UploadAttemptError};
+use re_teledrive_telegram::{
+    OrdinaryDocumentId, StorageChannel, StorageMessage, Telegram, UploadAttemptError,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// A caption alone is not evidence of bytes, identity or user consent. Its sole
-/// purpose here is to prevent an automatic resend on top of a pre-journal orphan.
-fn candidate(m: &StorageMessage) -> Option<(String, i32)> {
+/// purpose on its own is to prevent automatic resend. Only an unambiguous ordinary
+/// single-document caption, freshly verified content, and a supported historical
+/// catalog permit recovery without a local receipt.
+#[derive(Clone, Debug)]
+struct Orphan {
+    id: i32,
+    exact_single: bool,
+    size: u64,
+    name: String,
+    exact_path: String,
+}
+fn candidate(m: &StorageMessage) -> Option<(String, Orphan)> {
     let f = m.file.as_ref()?;
     let text = m.text.trim();
     let data: serde_json::Value = serde_json::from_str(
@@ -65,14 +77,120 @@ fn candidate(m: &StorageMessage) -> Option<(String, i32)> {
     if !native_folder::valid_local_folder_component(name) {
         return None;
     }
-    Some((cat::join_path(folder, name), m.id))
+    let path = cat::join_path(folder, name);
+    let exact_single = data.as_object().is_some_and(|obj| obj.len() == 1)
+        && text.starts_with("teledrive_file:")
+        && f.name == name
+        && m.id > 0
+        && f.size > 0
+        && name == cat::normalized_name(name)
+        && !cat::under_backup(&path);
+    Some((
+        native_folder::portable_path_key(&path),
+        Orphan {
+            id: m.id,
+            exact_single,
+            size: f.size,
+            name: f.name.clone(),
+            exact_path: path,
+        },
+    ))
 }
 pub(super) struct ContextState {
     account: i64,
     channel: i64,
     journal: Journal,
-    orphans: HashMap<String, HashSet<i32>>,
+    orphans: HashMap<String, Vec<Orphan>>,
+    legacy_allowed: bool,
+    recovered: usize,
+    conflicts: usize,
     referenced: HashSet<i32>,
+}
+fn legacy_candidate<'a>(
+    rows: &'a [Orphan],
+    allowed: bool,
+    journal_exists: bool,
+    full: &str,
+    name: &str,
+    p: native_folder::Part,
+) -> Option<&'a Orphan> {
+    if !allowed || journal_exists || p.index != 0 || p.count != 1 {
+        return None;
+    }
+    let [one] = rows else {
+        return None;
+    };
+    (one.exact_single && one.exact_path == full && one.name == name && one.size == p.size)
+        .then_some(one)
+}
+/// Adapter used identically by the real transport and the offline failure fixtures.
+trait Documents: Sync {
+    async fn verify(
+        &self,
+        account: i64,
+        id: i32,
+        name: &str,
+        size: u64,
+    ) -> Result<OrdinaryDocumentId, E>;
+    async fn compare(
+        &self,
+        account: i64,
+        id: i32,
+        name: &str,
+        size: u64,
+        out: &mut HashSink,
+    ) -> Result<OrdinaryDocumentId, E>;
+    async fn send(
+        &self,
+        reader: tokio::io::Take<tokio::fs::File>,
+        size: u64,
+        name: &str,
+        mime: &str,
+        caption: &str,
+    ) -> Result<OrdinaryDocumentId, UploadAttemptError>;
+}
+struct OwnedDocuments<'a> {
+    t: &'a Telegram,
+    c: &'a StorageChannel,
+}
+impl Documents for OwnedDocuments<'_> {
+    async fn verify(
+        &self,
+        account: i64,
+        id: i32,
+        name: &str,
+        size: u64,
+    ) -> Result<OrdinaryDocumentId, E> {
+        Ok(self
+            .t
+            .verify_owned_document(self.c, account, id, Some(name), size)
+            .await?)
+    }
+    async fn compare(
+        &self,
+        account: i64,
+        id: i32,
+        name: &str,
+        size: u64,
+        out: &mut HashSink,
+    ) -> Result<OrdinaryDocumentId, E> {
+        Ok(self
+            .t
+            .download_for_comparison(self.c, account, id, Some(name), size, out)
+            .await?)
+    }
+    async fn send(
+        &self,
+        mut reader: tokio::io::Take<tokio::fs::File>,
+        size: u64,
+        name: &str,
+        mime: &str,
+        caption: &str,
+    ) -> Result<OrdinaryDocumentId, UploadAttemptError> {
+        self.t
+            .upload_stream_with_receipt(self.c, &mut reader, size, name, mime, caption)
+            .await
+    }
 }
 impl ContextState {
     pub(super) async fn open(a: &App) -> Result<Self, E> {
@@ -106,12 +224,24 @@ impl ContextState {
             .flat_map(|r| r.message_ids())
             .filter_map(|m| i32::try_from(m).ok())
             .collect();
-        let mut orphans = HashMap::<String, HashSet<i32>>::new();
-        for (path, id) in all {
-            if !referenced.contains(&id) {
-                orphans.entry(path).or_default().insert(id);
+        let historical: HashSet<_> = history
+            .iter()
+            .flat_map(|m| &m.chunk.files)
+            .flat_map(|f| f.message_ids())
+            .filter_map(|n| i32::try_from(n).ok())
+            .collect();
+        // Unknown/vault index generations may not expose usable historical references.
+        let legacy_allowed = history
+            .iter()
+            .all(|s| s.chunk.e2ee.is_none() && s.chunk.version <= 3);
+        let mut orphans = HashMap::<String, Vec<Orphan>>::new();
+        for (path, mut o) in all {
+            if !referenced.contains(&o.id) {
+                o.exact_single &= !historical.contains(&o.id);
+                orphans.entry(path).or_default().push(o);
             }
         }
+        let referenced = referenced.union(&historical).copied().collect();
         let journal = Journal::open(&a.profile)?;
         Ok(Self {
             account,
@@ -119,6 +249,9 @@ impl ContextState {
             journal,
             orphans,
             referenced,
+            legacy_allowed,
+            recovered: 0,
+            conflicts: 0,
         })
     }
     async fn compare(
@@ -196,6 +329,17 @@ impl ContextState {
         if c.id != self.channel {
             return Err(LocalFolderImportError::RemoteUnverified.into());
         }
+        self.deliver_with(&OwnedDocuments { t, c }, row, path, part, digest)
+            .await
+    }
+    async fn deliver_with(
+        &mut self,
+        net: &impl Documents,
+        row: &cat::TeleFile,
+        path: &Path,
+        part: native_folder::Part,
+        digest: [u8; 32],
+    ) -> Result<Option<i32>, E> {
         let full = row.full_path();
         let key = UploadKey::new(
             self.account,
@@ -205,17 +349,55 @@ impl ContextState {
             digest,
         )?;
         let receipt = self.journal.lookup(&key);
-        if self.journal.has_other_receipt(&key)
-            || receipt.is_some_and(|r| r.pending.is_some())
-            || self.orphans.get(&full).is_some_and(|unindexed| {
-                !unindexed
-                    .iter()
-                    .all(|id| receipt.is_some_and(|r| r.parts.iter().any(|p| p.message_id == *id)))
-            })
-        {
+        if self.journal.has_other_receipt(&key) || receipt.is_some_and(|r| r.pending.is_some()) {
             return Ok(None);
         }
-        let (document, caption) = part.wire_labels(row);
+        let (tag_name, caption) = part.wire_labels(row);
+        let document = tag_name;
+        let orphan_rows = self.orphans.get(&native_folder::portable_path_key(&full));
+        if let Some(rows) = orphan_rows
+            && !rows
+                .iter()
+                .all(|o| receipt.is_some_and(|r| r.parts.iter().any(|p| p.message_id == o.id)))
+        {
+            let Some(o) = legacy_candidate(
+                rows,
+                self.legacy_allowed,
+                receipt.is_some(),
+                &full,
+                &document,
+                part,
+            ) else {
+                return Ok(None);
+            };
+            // Exact original path and single-document shape, no former catalog reference,
+            // no transfer of plaintext into an encrypted vault. Download verifies
+            // account, channel, immutable ID, file size, eligibility and source name.
+            let mut sink = HashSink::default();
+            let Ok(proof) = net
+                .compare(self.account, o.id, &document, part.size, &mut sink)
+                .await
+            else {
+                return Ok(None);
+            };
+            if proof.message_id != o.id || proof.size != part.size || proof.document_id == 0 {
+                return Ok(None);
+            }
+            if sink.count != part.size {
+                return Ok(None);
+            }
+            if <[u8; 32]>::from(sink.state.finalize()) != digest {
+                self.conflicts += 1;
+                return Ok(None);
+            }
+            // Make a verified-byte receipt for interrupted catalog publication. No
+            // message was sent; a crash before ack fails conservatively on next run.
+            self.journal.begin(&key, 0, 1, part.size)?;
+            self.journal
+                .ack(&key, proof.message_id, proof.document_id)?;
+            self.recovered += 1;
+            return Ok(Some(proof.message_id));
+        }
         if let Some(proof) = receipt
             .and_then(|r| r.parts.get(part.index as usize))
             .copied()
@@ -226,28 +408,30 @@ impl ContextState {
             {
                 return Ok(None);
             }
-            let Ok(actual) = t
-                .verify_owned_document(
-                    c,
-                    self.account,
-                    proof.message_id,
-                    Some(&document),
-                    part.size,
-                )
+            let Ok(actual) = net
+                .verify(self.account, proof.message_id, &document, part.size)
                 .await
             else {
                 return Ok(None);
             };
-            return Ok((actual.document_id == proof.document_id).then_some(proof.message_id));
+            if actual.message_id != proof.message_id || actual.size != part.size {
+                return Ok(None);
+            }
+            if actual.document_id != proof.document_id {
+                return Ok(None);
+            }
+            if part.index + 1 == part.count {
+                self.recovered += 1;
+            }
+            return Ok(Some(proof.message_id));
         }
         let mut f = tokio::fs::File::open(path).await?;
         f.seek(std::io::SeekFrom::Start(part.offset)).await?;
         self.journal
             .begin(&key, part.index, part.count, part.size)?;
-        match t
-            .upload_stream_with_receipt(
-                c,
-                &mut f.take(part.size),
+        match net
+            .send(
+                f.take(part.size),
                 part.size,
                 &document,
                 row.mime(),
@@ -256,6 +440,9 @@ impl ContextState {
             .await
         {
             Ok(r) => {
+                if r.size != part.size || r.message_id <= 0 || r.document_id == 0 {
+                    return Err(LocalFolderImportError::RemoteUnverified.into());
+                }
                 self.journal
                     .ack(&key, r.message_id, r.document_id)
                     .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
@@ -276,6 +463,12 @@ impl ContextState {
                 Err(LocalFolderImportError::RemoteUnverified.into())
             }
         }
+    }
+    pub(super) fn conflicts(&self) -> usize {
+        self.conflicts
+    }
+    pub(super) fn recovered(&self) -> usize {
+        self.recovered
     }
     pub(super) fn committed(&mut self, added: &[cat::TeleFile]) {
         self.referenced.extend(

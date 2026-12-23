@@ -205,6 +205,7 @@ impl TransferPanelLayout {
         let total = state.total_count();
         let done = state.done_count();
         let errors = state.error_count();
+        let processed = state.processed_count();
         let active = state.active_count();
         let overall = state.overall_percent();
         let all_finished = state.is_all_finished();
@@ -282,10 +283,18 @@ impl TransferPanelLayout {
 
         // Subheader + overall progress bar.
         let sub_text = if total > 1 {
-            format!(
-                "{} ({done}/{total})",
-                super::t(lang, "Uploads", "Загрузки")
-            )
+            if errors > 0 {
+                format!(
+                    "{} ({processed}/{total} · {}: {errors})",
+                    super::t(lang, "Uploads", "Загрузки"),
+                    super::t(lang, "errors", "ошибок")
+                )
+            } else {
+                format!(
+                    "{} ({processed}/{total})",
+                    super::t(lang, "Uploads", "Загрузки")
+                )
+            }
         } else {
             super::t(lang, "Uploads", "Загрузки").to_owned()
         };
@@ -483,12 +492,20 @@ fn header_title(
         };
     }
     if active > 0 || !state.is_all_finished() {
+        let processed = state.processed_count();
         return format!(
-            "{} {done}/{total} ({overall}%)",
+            "{} {processed}/{total} ({overall}%)",
             super::t(lang, "Uploading", "Загрузка")
         );
     }
     if errors > 0 {
+        if done > 0 {
+            return format!(
+                "{} {done}/{total} · {}: {errors}",
+                super::t(lang, "Uploaded", "Загружено"),
+                super::t(lang, "errors", "ошибок")
+            );
+        }
         return format!(
             "{}: {errors}",
             super::t(lang, "Upload errors", "Ошибки загрузки")
@@ -618,5 +635,75 @@ mod tests {
         let clamped = TransferPanelLayout::new(short, 96, 200, &state, false, 0).unwrap();
         assert!(clamped.bounds.y >= 200);
         assert!(TransferPanelLayout::new(short, 96, 280, &state, false, 0).is_none());
+    }
+
+    #[test]
+    fn transfer_header_and_progress_advance_across_failed_items() {
+        let mut items = Vec::with_capacity(1487);
+        for i in 0..69 {
+            items.push(sample_item(i, TransferStatus::Done));
+        }
+        for i in 69..148 {
+            let mut failed = sample_item(i, TransferStatus::Error);
+            failed.progress_pct = 0;
+            items.push(failed);
+        }
+        let mut active = sample_item(148, TransferStatus::Active);
+        active.progress_pct = 95;
+        items.push(active);
+        for i in 149..1487 {
+            let mut pending = sample_item(i, TransferStatus::Pending);
+            pending.progress_pct = 0;
+            items.push(pending);
+        }
+        let state = TransferPanelState {
+            visible: true,
+            generation: 1,
+            items,
+            ..Default::default()
+        };
+        assert_eq!(state.done_count(), 69);
+        assert_eq!(state.error_count(), 79);
+        assert_eq!(state.processed_count(), 148);
+        assert_eq!(state.overall_percent(), 10);
+        let title = header_title(
+            &state,
+            Language::Russian,
+            state.overall_percent(),
+            state.active_count(),
+            state.done_count(),
+            state.error_count(),
+            state.total_count(),
+        );
+        assert!(title.contains("148/1487"), "unexpected title: {title}");
+        assert!(title.contains("10%"), "unexpected title: {title}");
+
+        let finished = TransferPanelState {
+            visible: true,
+            generation: 2,
+            items: vec![
+                sample_item(1, TransferStatus::Done),
+                sample_item(2, TransferStatus::Done),
+                {
+                    let mut failed = sample_item(3, TransferStatus::Error);
+                    failed.progress_pct = 0;
+                    failed
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(finished.is_all_finished());
+        assert_eq!(finished.overall_percent(), 100);
+        let done_title = header_title(
+            &finished,
+            Language::Russian,
+            finished.overall_percent(),
+            finished.active_count(),
+            finished.done_count(),
+            finished.error_count(),
+            finished.total_count(),
+        );
+        assert!(done_title.contains("2/3"), "unexpected title: {done_title}");
+        assert!(done_title.contains("1"), "unexpected title: {done_title}");
     }
 }

@@ -538,6 +538,10 @@ impl TransferPanelState {
             .count()
     }
 
+    pub fn processed_count(&self) -> usize {
+        self.done_count().saturating_add(self.error_count())
+    }
+
     pub fn total_count(&self) -> usize {
         self.items.len()
     }
@@ -554,7 +558,7 @@ impl TransferPanelState {
             .items
             .iter()
             .map(|i| match i.status {
-                TransferStatus::Done => 100u64,
+                TransferStatus::Done | TransferStatus::Error => 100u64,
                 _ => u64::from(i.progress_pct.min(100)),
             })
             .sum();

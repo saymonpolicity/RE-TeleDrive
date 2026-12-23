@@ -2851,6 +2851,7 @@ async fn io_action(
                                         }
                                         FolderFileOutcome::Failed => {
                                             item.status = TransferStatus::Error;
+                                            item.progress_pct = 0;
                                             item.detail = l
                                                 .text("Skipped (error)", "Пропущен (ошибка)")
                                                 .into();

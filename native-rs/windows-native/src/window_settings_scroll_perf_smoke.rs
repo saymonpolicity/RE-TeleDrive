@@ -10,6 +10,7 @@ use crate::{
 
 const ENABLE: &str = "RE_TELEDRIVE_SETTINGS_SCROLL_SYNTHETIC";
 const COLD: &str = "RE_TELEDRIVE_SETTINGS_COLD_SYNTHETIC";
+const NORMAL_DELAY: &str = "RE_TELEDRIVE_SETTINGS_NORMAL_DELAY_MS";
 pub(super) const SOURCE_ROWS: usize = 5;
 const PACE: Duration = Duration::from_millis(48);
 const QUIET: Duration = Duration::from_millis(115);
@@ -26,6 +27,7 @@ enum CacheScenario {
     Reference,
     Warm,
     Cold,
+    Normal,
 }
 
 impl CacheScenario {
@@ -43,7 +45,29 @@ impl CacheScenario {
             Self::Reference => "reference",
             Self::Warm => "warm",
             Self::Cold => "cold",
+            Self::Normal => "normal",
         }
+    }
+
+    fn unprimed_control(self) -> bool {
+        matches!(self, Self::Reference | Self::Cold)
+    }
+
+    /// The same normal idle scheduler as the product: never assume a raster
+    /// is ready at any particular dwell, just measure what actually happened.
+    fn delay_from_env(enabled: bool, cold: bool) -> Result<Option<Duration>, String> {
+        let Some(value) = std::env::var_os(NORMAL_DELAY) else {
+            return Ok(None);
+        };
+        if !enabled || cold {
+            return Err("Settings normal-delay requires the ordinary enabled cache, not reference/cold controls.".into());
+        }
+        let ms = value
+            .to_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| matches!(n, 0 | 250 | 1000 | 2000))
+            .ok_or("Settings normal delay must be 0, 250, 1000, or 2000 ms.")?;
+        Ok(Some(Duration::from_millis(ms)))
     }
 }
 
@@ -170,6 +194,9 @@ pub(super) struct SettingsScrollPerfSmoke {
     initial_geometry: u64,
     initially_zoomed: bool,
     initial_paint: Option<Paint>,
+    settings_click_post: Option<Instant>,
+    backup_click_post: Option<Instant>,
+    normal_delay: Option<Duration>,
     scenario: Option<CacheScenario>,
     cache_counts: CacheCounts,
     geometry: Option<Geometry>,
@@ -290,6 +317,10 @@ impl Burst {
                 }
                 self.warm_wait = Some(now.saturating_duration_since(wait));
             }
+            CacheScenario::Normal => {
+                // Do not wait for full priming. The caller gates the first
+                // burst on actual elapsed time since the settled tab paint.
+            }
             CacheScenario::Reference | CacheScenario::Cold => {
                 if ready || counts != CacheCounts::default() {
                     return Err(format!(
@@ -312,10 +343,19 @@ impl Burst {
         let Some(before) = self.cache_at_post else {
             return Ok(());
         };
-        if counts.idle_steps != before.idle_steps
-            || counts.idle_max_step_us != before.idle_max_step_us
+        let idle_changed = if scenario == CacheScenario::Normal {
+            // With production priming ON, idle work may naturally occur
+            // between packets or after motion stops. Only forbid counter
+            // regressions; report the observed activity without censoring it.
+            counts.idle_steps < before.idle_steps
+                || counts.idle_max_step_us < before.idle_max_step_us
+        } else {
+            counts.idle_steps != before.idle_steps
+                || counts.idle_max_step_us != before.idle_max_step_us
+        };
+        if idle_changed
             || counts.paints < before.paints
-            || (scenario != CacheScenario::Warm && counts != CacheCounts::default())
+            || (scenario.unprimed_control() && counts != CacheCounts::default())
         {
             return Err(format!(
                 "Settings {} {} changed its idle prime counters during real timed wheel motion, or used a cache in an unprimed control: pre-input={before:?}, current={counts:?}.",
@@ -536,6 +576,11 @@ impl Burst {
         let counters = self.cache_at_post.zip(self.cache_at_stop);
         serde_json::json!({
             "cache_ready_before_first_post": self.cache_ready_before_first_post,
+            "idle_warm_steps_before_first_post": self.cache_at_post.map(|v|v.idle_steps),
+            "idle_warm_max_step_before_first_post_ms": self.cache_at_post.map(|v|v.idle_max_step_us as f64 / 1000.0),
+            "cached_paints_before_first_post": self.cache_at_post.map(|v|v.paints),
+            "idle_warm_steps_at_stop": self.cache_at_stop.map(|v|v.idle_steps),
+            "idle_warm_max_step_at_stop_ms": self.cache_at_stop.map(|v|v.idle_max_step_us as f64 / 1000.0),
             "idle_warm_wait_ms": self.warm_wait.map(ms),
             "phase_to_first_post_ms": duration(Some(self.entered), self.first_post),
             "idle_warm_steps_during_motion": counters.map(|(a,b)| b.idle_steps - a.idle_steps),
@@ -566,9 +611,14 @@ impl Burst {
 
 impl SettingsScrollPerfSmoke {
     pub(super) fn measuring(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|burst| burst.posted != 0 && burst.stopped.is_none())
+        // Controlled warm/cold/reference fixtures freeze smoke-only idle
+        // work around posted/undispatched input. Normal deliberately does not:
+        // the production scheduler and pending-motion guards own this decision.
+        self.scenario != Some(CacheScenario::Normal)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|burst| burst.posted != 0 && burst.stopped.is_none())
     }
 
     pub(super) fn phase(&self) -> String {
@@ -602,7 +652,14 @@ impl SettingsScrollPerfSmoke {
             "idle_warm_steps": self.cache_counts.idle_steps,
             "idle_max_step_us": self.cache_counts.idle_max_step_us,
             "cached_motion_paints": self.cache_counts.paints,
-            "cache_timing_note": "Warm readiness is verified before posting. Idle work and its maximum wall step are reported separately from scroll latency. Cold leaves scroll caching enabled but opts out of idle priming; reference disables the scroll cache.",
+            "cache_timing_note": "Warm readiness is verified before posting. Idle work and its maximum wall step are reported separately from scroll latency. Cold leaves scroll caching enabled but opts out of idle priming; reference disables the scroll cache. Normal uses the ordinary idle scheduler, never waits for cache readiness and gates the first packet only on requested elapsed dwell from the settled Backup paint.",
+            "normal_requested_dwell_ms": self.normal_delay.map(ms),
+            "settings_click_to_backup_click_ms": elapsed(self.settings_click_post,self.backup_click_post),
+            "backup_click_to_settled_tab_end_paint_ms": elapsed(self.backup_click_post,self.initial_paint.map(|p|p.ended)),
+            "settled_tab_wm_paint_wall_ms": self.initial_paint.map(|p|ms(p.ended.saturating_duration_since(p.started))),
+            "settled_tab_to_first_wheel_post_ms": elapsed(self.initial_paint.map(|p|p.ended),self.completed.first().and_then(|b|b.first_post)),
+            "backup_click_to_first_changed_scroll_end_paint_ms": elapsed(self.backup_click_post,self.completed.first().and_then(|b|b.first_changed)),
+            "tab_timing_note": "Times are from queued real click to first fully drawn, unclipped, stationary Backup EndPaint; animated compositor samples are not exposed in this hook. Actual dwell includes initial untimed pixel proof and timer scheduling; wheel latency excludes dwell.",
             "fixture_display_rows": SOURCE_ROWS, "maximized": true, "dpi": g.dpi,
             "client_width_px": g.client.w, "client_height_px": g.client.h,
             "outer_width_px": g.outer.w, "outer_height_px": g.outer.h,
@@ -617,6 +674,12 @@ impl SettingsScrollPerfSmoke {
             "directions": self.completed.iter().map(Burst::report).collect::<Vec<_>>(),
         })
     }
+}
+
+fn elapsed(from: Option<Instant>, to: Option<Instant>) -> Option<f64> {
+    from.zip(to)
+        .and_then(|(a, b)| b.checked_duration_since(a))
+        .map(ms)
 }
 
 fn ms(d: Duration) -> f64 {
@@ -849,7 +912,9 @@ pub(super) fn record_paint(s: &mut State, paint: Paint) -> Result<(), String> {
             && encloses(paint.dirty, paint.viewport)
             && s.settings_body_frame().is_none()
         {
-            s.smoke_settings_scroll_perf.initial_paint = Some(paint);
+            s.smoke_settings_scroll_perf
+                .initial_paint
+                .get_or_insert(paint);
         }
     } else {
         let counts = CacheCounts::read(s);
@@ -917,8 +982,13 @@ pub(super) unsafe fn advance(h: HWND, s: &mut State) -> Result<bool, String> {
                 return Err("Settings scrolling cadence fixture requires its explicit full-motion test policy.".into());
             }
             let cold = std::env::var_os(COLD).is_some_and(|v| v == "1");
-            s.smoke_settings_scroll_perf.scenario =
-                Some(CacheScenario::select(s.scroll_caches_enabled, cold)?);
+            let normal_delay = CacheScenario::delay_from_env(s.scroll_caches_enabled, cold)?;
+            s.smoke_settings_scroll_perf.normal_delay = normal_delay;
+            s.smoke_settings_scroll_perf.scenario = Some(if normal_delay.is_some() {
+                CacheScenario::Normal
+            } else {
+                CacheScenario::select(s.scroll_caches_enabled, cold)?
+            });
             s.smoke_settings_scroll_perf.initial_geometry = s.geometry_seq;
             s.smoke_settings_scroll_perf.initially_zoomed = IsZoomed(h) != 0;
             if !s.smoke_settings_scroll_perf.initially_zoomed
@@ -938,6 +1008,7 @@ pub(super) unsafe fn advance(h: HWND, s: &mut State) -> Result<bool, String> {
                 .layout(h)
                 .hover_rect(Hit::Settings)
                 .ok_or("The maximized Drive has no Settings gear.")?;
+            s.smoke_settings_scroll_perf.settings_click_post = Some(Instant::now());
             click(h, r)?;
             s.smoke_settings_scroll_perf.phase = Phase::Opening;
             s.smoke_settings_scroll_perf.phase_at = Some(now);
@@ -951,6 +1022,7 @@ pub(super) unsafe fn advance(h: HWND, s: &mut State) -> Result<bool, String> {
                 .iter()
                 .find(|t| t.hit == SettingsHit::Navigate(Section::Backup))
                 .ok_or("The Settings sidebar has no real Backup tab.")?;
+            s.smoke_settings_scroll_perf.backup_click_post = Some(Instant::now());
             click(h, target.rect)?;
             s.smoke_settings_scroll_perf.phase = Phase::Backup;
             s.smoke_settings_scroll_perf.phase_at = Some(now);
@@ -983,6 +1055,19 @@ pub(super) unsafe fn advance(h: HWND, s: &mut State) -> Result<bool, String> {
                 .smoke_settings_scroll_perf
                 .scenario
                 .ok_or("Missing Settings scroll cache scenario.")?;
+            if phase == Phase::Forward
+                && s.smoke_settings_scroll_perf
+                    .active
+                    .as_ref()
+                    .is_some_and(|b| b.posted == 0)
+                && let Some(dwell) = s.smoke_settings_scroll_perf.normal_delay
+                && let Some(stable) = s.smoke_settings_scroll_perf.initial_paint
+                && now.saturating_duration_since(stable.ended) < dwell
+            {
+                // Leave the real message loop free to prime. This is a
+                // monotonic-time gate, not a sleep and never a readiness gate.
+                return Ok(false);
+            }
             let counts = CacheCounts::read(s);
             let before_first_post = s
                 .smoke_settings_scroll_perf
@@ -1027,7 +1112,7 @@ pub(super) unsafe fn advance(h: HWND, s: &mut State) -> Result<bool, String> {
             // Only after settled and quiet; no reads contaminated the cadence.
             let pixels = witness(h, g)?;
             let counts = CacheCounts::read(s);
-            if scenario != CacheScenario::Warm && counts != CacheCounts::default() {
+            if scenario.unprimed_control() && counts != CacheCounts::default() {
                 return Err(format!(
                     "Settings {} constructed or used a scroll cache outside its measured burst: {counts:?}.",
                     scenario.key()
@@ -1214,6 +1299,46 @@ mod tests {
         assert!(
             !smoke.measuring(),
             "no forced extra motion paint after natural stop"
+        );
+    }
+
+    #[test]
+    fn normal_never_waits_for_readiness_or_suppresses_real_idle_schedule() {
+        let g = geometry_for_test();
+        let start = Instant::now();
+        let mut b = Burst::new(Pattern::Forward, g, start);
+        let partial = CacheCounts {
+            idle_steps: 2,
+            idle_max_step_us: 9,
+            paints: 0,
+        };
+        assert!(
+            b.arm_cache(CacheScenario::Normal, false, partial, start)
+                .unwrap()
+        );
+        assert!(!b.cache_ready_before_first_post);
+        let after = CacheCounts {
+            idle_steps: 3,
+            idle_max_step_us: 12,
+            paints: 1,
+        };
+        b.check_timed_cache(CacheScenario::Normal, after).unwrap();
+        b.finish_cache(CacheScenario::Normal, after).unwrap();
+        assert_eq!(b.report()["idle_warm_steps_before_first_post"], 2);
+        assert_eq!(b.report()["idle_warm_steps_during_motion"], 1);
+        assert!(
+            b.check_timed_cache(CacheScenario::Normal, CacheCounts::default())
+                .is_err()
+        );
+        b.note_post(start);
+        let fixture = SettingsScrollPerfSmoke {
+            scenario: Some(CacheScenario::Normal),
+            active: Some(b),
+            ..Default::default()
+        };
+        assert!(
+            !fixture.measuring(),
+            "normal fixture leaves production idle scheduling in charge"
         );
     }
 

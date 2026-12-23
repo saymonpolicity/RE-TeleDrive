@@ -27,7 +27,7 @@ const MAX_PANIC_DETAIL_CHARS: usize = 240;
 struct RotatingFile {
     path: PathBuf,
     prev_path: PathBuf,
-    file: File,
+    file: Option<File>,
     len: u64,
     max_bytes: u64,
 }
@@ -46,22 +46,25 @@ impl RotatingFile {
         Ok(Self {
             path: path.to_path_buf(),
             prev_path,
-            file,
+            file: Some(file),
             len,
             max_bytes,
         })
     }
 
     fn rotate(&mut self) -> io::Result<()> {
+        if let Some(mut old) = self.file.take() {
+            let _ = old.flush();
+            drop(old);
+        }
         let _ = fs::remove_file(&self.prev_path);
-        // Replace the file handle with a freshly opened target after renaming.
         let _ = fs::rename(&self.path, &self.prev_path);
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&self.path)?;
-        self.file = file;
+        self.file = Some(file);
         self.len = 0;
         Ok(())
     }
@@ -88,8 +91,19 @@ impl RotatingFile {
         if self.len > 0 && self.len.saturating_add(bytes.len() as u64) > self.max_bytes {
             let _ = self.rotate();
         }
-        if self.file.write_all(bytes).is_ok() {
-            let _ = self.file.flush();
+        if self.file.is_none()
+            && let Ok(file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+        {
+            self.len = file.metadata().map_or(0, |meta| meta.len());
+            self.file = Some(file);
+        }
+        if let Some(file) = self.file.as_mut()
+            && file.write_all(bytes).is_ok()
+        {
+            let _ = file.flush();
             self.len = self.len.saturating_add(bytes.len() as u64);
         }
     }

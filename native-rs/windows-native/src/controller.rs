@@ -4018,4 +4018,46 @@ mod tests {
         );
         close(&mut b);
     }
+
+    #[test]
+    fn folder_progress_formats_all_variants_in_english_and_russian() {
+        use re_teledrive::native_session::FolderProgress;
+        let samples: [fn() -> FolderProgress; 7] = [
+            || FolderProgress::Preparing,
+            || FolderProgress::Checking {
+                checked: 10,
+                total: 332,
+            },
+            || FolderProgress::File {
+                number: 4,
+                total: 20,
+                part: 1,
+                parts: 2,
+            },
+            || FolderProgress::SavingCatalog { files: 12 },
+            || FolderProgress::WaitToIndex {
+                seconds: 15,
+                files: 12,
+            },
+            || FolderProgress::WaitToResume {
+                number: 5,
+                total: 20,
+                seconds: 30,
+            },
+            || FolderProgress::Retrying {
+                number: 6,
+                total: 20,
+                attempt: 2,
+                max_attempts: 5,
+                seconds: 4,
+            },
+        ];
+        for make in samples {
+            let en = format_folder_progress(Language::English, make());
+            let ru = format_folder_progress(Language::Russian, make());
+            assert!(!en.trim().is_empty());
+            assert!(!ru.trim().is_empty());
+            assert_ne!(en, ru);
+        }
+    }
 }

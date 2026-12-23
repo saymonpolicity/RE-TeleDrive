@@ -82,6 +82,21 @@ fn known_wait(e: &grammers_client::InvocationError) -> Option<Duration> {
         _ => None,
     }
 }
+fn is_upload_part_rejection(e: &grammers_client::InvocationError) -> bool {
+    matches!(
+        e,
+        grammers_client::InvocationError::Rpc(r)
+            if r.code == 400
+                && matches!(
+                    r.name.as_str(),
+                    "FILE_PART_MISSING"
+                        | "FILE_PARTS_INVALID"
+                        | "FILE_ID_INVALID"
+                        | "PHOTO_SAVE_FILE_INVALID"
+                )
+    )
+}
+
 impl Error {
     /// Fixed, non-sensitive diagnostics for user-visible transfer failures.
     /// Never forward remote error text, filename, account or session data.
@@ -178,7 +193,16 @@ impl Error {
             match e {
                 Invoke::Dropped | Invoke::Transport(_) => true,
                 Invoke::Io(io) => is_transient_io_kind(io.kind()),
-                Invoke::Rpc(r) => r.code >= 500 || r.name == "FILE_PART_MISSING",
+                Invoke::Rpc(r) => {
+                    r.code >= 500
+                        || matches!(
+                            r.name.as_str(),
+                            "FILE_PART_MISSING"
+                                | "FILE_PARTS_INVALID"
+                                | "FILE_ID_INVALID"
+                                | "PHOTO_SAVE_FILE_INVALID"
+                        )
+                }
                 Invoke::Deserialize(_) | Invoke::Authentication(_) | Invoke::InvalidDc => false,
             }
         }
@@ -205,6 +229,8 @@ impl UploadAttemptError {
     fn after_send(e: grammers_client::InvocationError) -> Self {
         if let Some(d) = known_wait(&e) {
             Self::FloodWait(d)
+        } else if is_upload_part_rejection(&e) {
+            Self::NotSent(Error::Protocol(e))
         } else {
             Self::Uncertain(Error::Protocol(e))
         }
@@ -1255,6 +1281,24 @@ mod tests {
             caused_by: None,
         })
     }
+    #[test]
+    fn after_send_treats_explicit_upload_part_rejections_as_retriable_not_sent() {
+        for name in ["FILE_PART_MISSING", "FILE_PARTS_INVALID"] {
+            match UploadAttemptError::after_send(rpc(400, name, None)) {
+                UploadAttemptError::NotSent(err) => assert!(err.is_transient_upload_error()),
+                other => panic!("expected NotSent for {name}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(420, "FLOOD_WAIT", Some(12))),
+            UploadAttemptError::FloodWait(d) if d == Duration::from_secs(12)
+        ));
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(500, "INTERNAL", None)),
+            UploadAttemptError::Uncertain(_)
+        ));
+    }
+
     #[test]
     fn collect_unique_positive_ids_deduplicates_and_filters_non_positive() {
         let req = |message_id| DocumentVerifyRequest {

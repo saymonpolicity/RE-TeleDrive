@@ -4264,13 +4264,7 @@ unsafe fn paint_body(
         }
         let foot_width = l.selection.map_or(l.list.w, |bar| bar.bounds.x - l.list.x - l.p(8));
         let foot = Rect::new(l.list.x, l.sheet.bottom() - l.p(31), foot_width, l.p(24));
-        let status = if !detail.is_empty() {
-            detail
-        } else if s.busy {
-            t(lang, "Working…", "Выполняется…")
-        } else {
-            &s.status
-        };
+        let status = footer_status(detail, s.busy, &s.status, lang);
         text(
             dc,
             foot,
@@ -4287,6 +4281,18 @@ unsafe fn paint_body(
             bar.paint(dc, l, dirty, s, h, &f, p, source);
         }
         true
+    }
+}
+
+fn footer_status<'a>(detail: &'a str, busy: bool, status: &'a str, lang: Language) -> &'a str {
+    if !detail.is_empty() {
+        detail
+    } else if !status.trim().is_empty() {
+        status
+    } else if busy {
+        t(lang, "Working…", "Выполняется…")
+    } else {
+        ""
     }
 }
 
@@ -6051,5 +6057,21 @@ mod tests {
     fn file_labels() {
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(date(1709164800000), "2024-02-29");
+    }
+
+    #[test]
+    fn footer_status_preserves_live_progress_while_busy() {
+        assert_eq!(
+            footer_status("Error detail", true, "Uploading file 2/10", Language::English),
+            "Error detail"
+        );
+        assert_eq!(
+            footer_status("", true, "Загрузка файла 4/1642 · часть 1/1", Language::Russian),
+            "Загрузка файла 4/1642 · часть 1/1"
+        );
+        assert_eq!(footer_status("", true, "   ", Language::English), "Working…");
+        assert_eq!(footer_status("", true, "", Language::Russian), "Выполняется…");
+        assert_eq!(footer_status("", false, "Ready", Language::English), "Ready");
+        assert_eq!(footer_status("", false, "", Language::English), "");
     }
 }

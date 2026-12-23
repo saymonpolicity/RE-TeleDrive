@@ -27,6 +27,29 @@ impl RemoteFile {
         }
     }
 }
+/// Maximum number of documents verified in a single batched `get_messages_by_id` call.
+pub const VERIFY_BATCH_LIMIT: usize = 100;
+
+/// Metadata expectations for one document in [`Telegram::verify_owned_documents_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentVerifyRequest<'a> {
+    pub message_id: i32,
+    pub expected_name: Option<&'a str>,
+    pub expected_size: u64,
+    pub expected_caption: Option<&'a str>,
+}
+
+fn collect_unique_positive_ids(items: &[DocumentVerifyRequest<'_>]) -> Vec<i32> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        if item.message_id > 0 && seen.insert(item.message_id) {
+            ids.push(item.message_id);
+        }
+    }
+    ids
+}
+
 /// Authoritative identity of an acknowledged Telegram document. A receipt
 /// from a send response is not a substitute for rechecking a live document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,6 +622,62 @@ impl Telegram {
             expected_caption: Some(caption),
         };
         Ok(self.comparison_fetch(c, w).await?.1)
+    }
+    /// Read-only batched verification of up to [`VERIFY_BATCH_LIMIT`] owned documents.
+    ///
+    /// Performs a single account-binding check and a single `get_messages_by_id` RPC
+    /// for the entire batch, preserving per-document verification errors.
+    pub async fn verify_owned_documents_batch(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        items: &[DocumentVerifyRequest<'_>],
+    ) -> Result<Vec<Result<OrdinaryDocumentId>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > VERIFY_BATCH_LIMIT {
+            return Err(Error::Invalid("verify batch exceeds limit"));
+        }
+        self.comparison_account(c, account_id).await?;
+        let ids = collect_unique_positive_ids(items);
+        if ids.is_empty() {
+            return Ok(items
+                .iter()
+                .map(|_| Err(Error::Invalid("unverified storage document")))
+                .collect());
+        }
+        let rows = self
+            .download_client
+            .get_messages_by_id(c.peer, &ids)
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                Error::Protocol(e)
+            })?;
+        let by_id: std::collections::HashMap<i32, &Message> = rows
+            .iter()
+            .flatten()
+            .map(|msg| (msg.id(), msg))
+            .collect();
+        Ok(items
+            .iter()
+            .map(|item| {
+                let Some(msg) = by_id.get(&item.message_id) else {
+                    return Err(Error::Invalid("document not found"));
+                };
+                comparison_identity(
+                    c,
+                    msg,
+                    item.message_id,
+                    item.expected_name,
+                    item.expected_size,
+                    true,
+                    item.expected_caption,
+                )
+                .map(|(_, receipt)| receipt)
+            })
+            .collect())
     }
     /// Read an ordinary document for an authorized duplicate comparison.
     /// Callers supply current account-bound manifest data, compare all bytes,
@@ -1176,6 +1255,18 @@ mod tests {
             caused_by: None,
         })
     }
+    #[test]
+    fn collect_unique_positive_ids_deduplicates_and_filters_non_positive() {
+        let req = |message_id| DocumentVerifyRequest {
+            message_id,
+            expected_name: None,
+            expected_size: 1,
+            expected_caption: None,
+        };
+        let ids = collect_unique_positive_ids(&[req(10), req(0), req(-3), req(20), req(10), req(5)]);
+        assert_eq!(ids, vec![10, 20, 5]);
+    }
+
     #[test]
     fn transient_upload_error_classifies_only_retriable_transport_failures() {
         use grammers_client::InvocationError as Invoke;

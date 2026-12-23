@@ -698,6 +698,7 @@ impl State {
         }
         if !self.worker_stop_reported && self.ctl.worker_failed() {
             self.worker_stop_reported = true;
+            re_teledrive::diag::error("window", |b| b.push_str("event=storage_worker_stopped"));
             crate::window_lifecycle::record(crate::window_lifecycle::Event::StorageWorkerStopped);
         }
         if changed {
@@ -1355,6 +1356,10 @@ impl State {
         }
         self.inactive_backdrop = None;
         self.privacy_since = shield.then(Instant::now);
+        re_teledrive::diag::info("window", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=privacy_shield shield={shield}");
+        });
         KillTimer(h, PRIVACY_SHIELD_TIMER);
         if shield {
             self.covered_focus = GetFocus();
@@ -1893,6 +1898,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 data.external_deactivation.set(true);
             }
+            if msg == WM_ACTIVATEAPP {
+                re_teledrive::diag::info("window", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(b, "event=activate_app active={active}");
+                });
+            }
             PostMessageW(h, PRIVACY_SHIELD_SYNC, 0, 0);
             return DefWindowProcW(h, msg, w, l);
         }
@@ -1912,6 +1923,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if let Ok(mut s) = data.state.try_borrow_mut()
                     && s.policy.is_due(Duration::ZERO, true)
                 {
+                    re_teledrive::diag::info("window", |b| {
+                        b.push_str("event=lock_profile reason=minimized");
+                    });
                     s.lock_profile(h);
                 }
                 data.queue_settings_retirement(h);
@@ -2103,6 +2117,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(h, msg, w, l);
     };
     if msg == WM_TIMER && w == PULSE && a.policy.is_due(a.last_input.elapsed(), IsIconic(h) != 0) {
+        re_teledrive::diag::info("window", |b| {
+            b.push_str("event=lock_profile reason=idle");
+        });
         a.lock_profile(h);
     }
     if a.locked {
@@ -3146,6 +3163,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_CLOSE => {
             if !a.closing {
+                re_teledrive::diag::info("window", |b| b.push_str("event=main_close"));
                 crate::window_lifecycle::record(crate::window_lifecycle::Event::MainClose);
                 a.dismiss_suggestions(h);
                 a.welcome_teardown(h);
@@ -3747,6 +3765,7 @@ pub fn run(
             return Err("Could not create the native RE-TeleDrive window.".into());
         }
         crate::window_lifecycle::record(crate::window_lifecycle::Event::WindowCreated);
+        re_teledrive::diag::info("window", |b| b.push_str("event=window_created"));
         if smoke_test {
             use windows_sys::Win32::UI::HiDpi::{
                 AreDpiAwarenessContextsEqual, GetWindowDpiAwarenessContext,
@@ -3858,6 +3877,7 @@ pub fn run(
                 activation.as_ref(),
             ) {
                 frame_clock::Wake::Failed => {
+                    re_teledrive::diag::error("window", |b| b.push_str("event=get_message_failed"));
                     crate::window_lifecycle::record(
                         crate::window_lifecycle::Event::GetMessageFailed,
                     );
@@ -3956,6 +3976,9 @@ pub fn run(
                 && let Ok(mut state) = data.state.try_borrow_mut()
             {
                 if !state.locked && state.policy.is_due(state.last_input.elapsed(), false) {
+                    re_teledrive::diag::info("window", |b| {
+                        b.push_str("event=lock_profile reason=input_due");
+                    });
                     state.lock_profile(win);
                 }
                 if state.locked && message.hwnd != win {

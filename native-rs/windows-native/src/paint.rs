@@ -711,9 +711,15 @@ impl Layout {
         scroll: i32,
     ) -> Self {
         self.transfer_panel = if s.scope != Scope::Settings {
+            let top_limit = self
+                .list
+                .y
+                .max(self.drive_tools.folder.bottom() + self.p(8))
+                .max(self.header + self.p(8));
             transfer_panel::TransferPanelLayout::new(
                 self.client,
                 self.dpi,
+                top_limit,
                 &s.transfers,
                 minimized,
                 scroll,

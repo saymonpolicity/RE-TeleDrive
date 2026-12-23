@@ -35,6 +35,7 @@ impl TransferPanelLayout {
     pub fn new(
         client: Rect,
         dpi: u32,
+        top_limit: i32,
         state: &TransferPanelState,
         minimized: bool,
         scroll: i32,
@@ -49,6 +50,11 @@ impl TransferPanelLayout {
         let row_h = p(54);
         let subheader_h = p(34);
         let more_h = p(28);
+        let safe_top = top_limit.max(client.y + p(12));
+        let available_h = client.bottom() - margin - safe_top;
+        if available_h < header_h {
+            return None;
+        }
         let visible_rows = state.items.len().min(MAX_VISIBLE_ROWS);
         let has_more = state.items.len() > MAX_VISIBLE_ROWS;
         let has_note_only = state.items.is_empty() && !state.phase_note.is_empty();
@@ -59,26 +65,27 @@ impl TransferPanelLayout {
                 + (visible_rows as i32) * row_h
                 + if has_more { more_h } else { 0 }
         };
-        let max_expanded = p(384).min((client.h - p(96)).max(header_h + p(56)));
-        let h = if minimized {
+        let max_expanded = p(384).min(available_h).max(header_h);
+        let h = if minimized || available_h < header_h + p(56) {
             header_h
         } else {
             (header_h + content_h).min(max_expanded).max(header_h + p(56))
         };
         let x = (client.right() - w - margin).max(client.x + p(12));
-        let y = (client.bottom() - h - margin).max(client.y + p(12));
+        let y = (client.bottom() - h - margin).max(safe_top);
+        let effective_minimized = minimized || h <= header_h;
         let bounds = Rect::new(x, y, w, h);
         let header = Rect::new(x, y, w, header_h);
         let btn = p(28);
         let btn_y = y + (header_h - btn) / 2;
         let close = Rect::new(header.right() - p(12) - btn, btn_y, btn, btn);
         let toggle = Rect::new(close.x - p(4) - btn, btn_y, btn, btn);
-        let body = if minimized {
+        let body = if effective_minimized {
             Rect::new(x, header.bottom(), w, 0)
         } else {
             Rect::new(x, header.bottom(), w, (bounds.bottom() - header.bottom()).max(0))
         };
-        let list = if minimized || has_note_only {
+        let list = if effective_minimized || has_note_only {
             body
         } else {
             Rect::new(
@@ -89,7 +96,7 @@ impl TransferPanelLayout {
             )
         };
         let full_list_h = (visible_rows as i32) * row_h + if has_more { more_h } else { 0 };
-        let max_scroll = if minimized || has_note_only {
+        let max_scroll = if effective_minimized || has_note_only {
             0
         } else {
             (full_list_h - list.h).max(0)
@@ -102,7 +109,7 @@ impl TransferPanelLayout {
             close,
             body,
             list,
-            minimized,
+            minimized: effective_minimized,
             scroll,
             max_scroll,
             dpi,
@@ -580,7 +587,7 @@ mod tests {
             ..Default::default()
         };
         let client = Rect::new(0, 0, 1280, 720);
-        let collapsed = TransferPanelLayout::new(client, 96, &state, true, 999).unwrap();
+        let collapsed = TransferPanelLayout::new(client, 96, 180, &state, true, 999).unwrap();
         assert_eq!(collapsed.max_scroll, 0);
         assert_eq!(collapsed.bounds.h, collapsed.header.h);
         assert_eq!(
@@ -596,13 +603,20 @@ mod tests {
             Some(Hit::TransferHeader)
         );
 
-        let expanded = TransferPanelLayout::new(client, 96, &state, false, 999_999).unwrap();
+        let expanded = TransferPanelLayout::new(client, 96, 180, &state, false, 999_999).unwrap();
         assert!(expanded.max_scroll > 0);
         assert_eq!(expanded.scroll, expanded.max_scroll);
+        assert!(expanded.bounds.y >= 180);
         assert_eq!(
             expanded.hit(expanded.body.x + 10, expanded.body.y + 10),
             Some(Hit::TransferPanel)
         );
         assert_eq!(expanded.hit(10, 10), None);
+
+        // Panel never overlaps toolbar on short windows.
+        let short = Rect::new(0, 0, 1024, 320);
+        let clamped = TransferPanelLayout::new(short, 96, 200, &state, false, 0).unwrap();
+        assert!(clamped.bounds.y >= 200);
+        assert!(TransferPanelLayout::new(short, 96, 280, &state, false, 0).is_none());
     }
 }

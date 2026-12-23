@@ -22,6 +22,7 @@ enum Attempt {
     Accept,
     Flood,
     LostReply,
+    NotSent,
 }
 
 #[derive(Default)]
@@ -139,6 +140,11 @@ impl Documents for FakeNetwork {
         let mut log = self.log.lock().unwrap();
         log.send.push((name.into(), bytes.clone()));
         let outcome = log.outcomes.pop_front().unwrap_or(Attempt::Accept);
+        if matches!(outcome, Attempt::NotSent) {
+            return Err(UploadAttemptError::NotSent(TelegramError::Invalid(
+                "synthetic unsent",
+            )));
+        }
         if matches!(outcome, Attempt::Flood) {
             return Err(UploadAttemptError::FloodWait(Duration::from_secs(7)));
         }

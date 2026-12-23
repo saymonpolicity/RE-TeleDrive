@@ -60,6 +60,64 @@ fn known_wait(e: &grammers_client::InvocationError) -> Option<Duration> {
     }
 }
 impl Error {
+    /// Fixed, non-sensitive diagnostics for user-visible transfer failures.
+    /// Never forward remote error text, filename, account or session data.
+    pub fn upload_diagnostic(&self) -> Option<&'static str> {
+        use grammers_client::InvocationError as Invoke;
+        fn io(kind: std::io::ErrorKind) -> &'static str {
+            use std::io::ErrorKind::*;
+            match kind {
+                TimedOut => "IO_TIMEOUT",
+                ConnectionAborted | ConnectionReset | BrokenPipe | UnexpectedEof => {
+                    "CONNECTION_LOST"
+                }
+                PermissionDenied => "ACCESS_DENIED",
+                NotFound => "FILE_NOT_FOUND",
+                _ => "IO_ERROR",
+            }
+        }
+        fn rpc(e: &Invoke) -> &'static str {
+            match e {
+                Invoke::Rpc(r) => match r.name.as_str() {
+                    "CHAT_WRITE_FORBIDDEN" => "CHAT_WRITE_FORBIDDEN",
+                    "CHANNEL_PRIVATE" => "CHANNEL_PRIVATE",
+                    "FILE_PART_MISSING" => "FILE_PART_MISSING",
+                    "FILE_PARTS_INVALID" => "FILE_PARTS_INVALID",
+                    "MEDIA_INVALID" => "MEDIA_INVALID",
+                    "SESSION_REVOKED" => "SESSION_REVOKED",
+                    "AUTH_KEY_UNREGISTERED" => "AUTH_KEY_UNREGISTERED",
+                    _ => match r.code {
+                        400 => "RPC_400",
+                        401 => "RPC_401",
+                        403 => "RPC_403",
+                        420 => "RPC_420",
+                        500 => "RPC_500",
+                        _ => "RPC_ERROR",
+                    },
+                },
+                Invoke::Io(e) => io(e.kind()),
+                Invoke::Dropped => "REQUEST_DROPPED",
+                Invoke::Transport(_) => "TRANSPORT_ERROR",
+                Invoke::Deserialize(_) => "UNREADABLE_RESPONSE",
+                Invoke::Authentication(_) => "CONNECTION_AUTH_ERROR",
+                Invoke::InvalidDc => "INVALID_DC",
+            }
+        }
+        match self {
+            Error::Io(e) => Some(
+                e.get_ref()
+                    .and_then(|e| e.downcast_ref::<Invoke>())
+                    .map_or_else(|| io(e.kind()), rpc),
+            ),
+            Error::Protocol(e) => Some(rpc(e)),
+            Error::Invalid(
+                "ordinary document required"
+                | "protected or mismatched document or caption"
+                | "unverified storage document",
+            ) => Some("DOCUMENT_RESPONSE_MISMATCH"),
+            _ => None,
+        }
+    }
     /// Server-proven retry duration, including this session's enforced cooldown.
     /// Unknown transport failures and unqualified FLOOD responses remain errors.
     pub fn retry_after(&self) -> Option<Duration> {

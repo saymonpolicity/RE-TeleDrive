@@ -1401,7 +1401,7 @@ impl State {
         if frame.scope == Scope::Settings {
             // Full, stable owner content, not a captured desktop or delayed
             // transition framebuffer. Dismissed child panels never leak here.
-            self.paint_settings_frame(h, dc, None);
+            self.paint_settings_frame(h, dc, None, None);
             return true;
         }
         paint::render(
@@ -1458,8 +1458,12 @@ impl State {
     /// input has no mouse anchor: a pointer over Search must not retarget it.
     fn keyboard_selection_menu(&mut self, h: HWND) {
         let frame = self.ctl.snapshot();
-        let Some(id) = frame.selected.first() else { return };
-        let Some(i) = frame.rows.iter().position(|row| &row.id == id) else { return };
+        let Some(id) = frame.selected.first() else {
+            return;
+        };
+        let Some(i) = frame.rows.iter().position(|row| &row.id == id) else {
+            return;
+        };
         // SAFETY: called by the owner UI thread for its live Drive window.
         let layout = unsafe { self.layout(h) };
         let visible = layout.cell(i).overlap(layout.list).unwrap_or(layout.list);
@@ -2130,7 +2134,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     let wheel_dispatched =
         (msg == WM_MOUSEWHEEL && a.smoke_settings_scroll_only).then(Instant::now);
     if matches!(msg, WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST | WM_VSCROLL | WM_CAPTURECHANGED)
+        && (msg != WM_MOUSEMOVE || !GetCapture().is_null())
     {
+        // Hover alone does not change Settings pixels or scroll position.
+        // Dragging, clicks, wheels and keys still defer all idle work.
         a.settings_warm_input();
     }
     match msg {
@@ -2323,13 +2330,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     output,
                     sample.is_some() || a.settings_scroll_pending(),
                     |buffer| {
-                        settings_paint = a.paint_settings_frame(h, buffer, sample);
+                        settings_paint = a.paint_settings_frame(
+                            h,
+                            buffer,
+                            sample,
+                            Some(Rect::from_win(ps.rcPaint)),
+                        );
                         settings_paint.0
                     },
                 ) {
                     // Resource exhaustion must not expose an intermediate
                     // clear/alpha overlay on a visible window.
-                    settings_paint = a.paint_settings_frame(h, dc, None);
+                    settings_paint = a.paint_settings_frame(h, dc, None, None);
                 }
                 let (drawn, composited, shown_scroll) = settings_paint;
                 EndPaint(h, &ps);

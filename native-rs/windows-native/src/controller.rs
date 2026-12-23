@@ -2299,6 +2299,29 @@ fn upload_error(m: &mut Model, err: &(dyn std::error::Error + 'static)) -> Strin
                 l.text("Import incomplete", "Импорт не завершён")
             )
         }
+        Some(LocalFolderImportError::TransportDetail {diagnostic,reason}) => {
+            let text = upload_error(m, reason.as_ref());
+            format!("{diagnostic}: {text}")
+        }
+        Some(LocalFolderImportError::SourceUnavailable) => l.text(
+            "Could not read or stage this selected file. Check file access and free disk space.",
+            "Не удалось прочитать файл или его временную копию. Проверьте доступ и свободное место.").into(),
+        Some(LocalFolderImportError::ReceiptUnavailable) => l.text(
+            "Cannot save transfer receipts. Check local disk space before retrying.",
+            "Не удалось сохранить квитанцию передачи. Перед повтором проверьте свободное место.").into(),
+        Some(LocalFolderImportError::WaitElapsed {seconds}) => format!("{} {seconds} {} {}",
+            l.text("Telegram paused the upload for", "Telegram приостановил загрузку на"), l.text("seconds.", "секунд."),
+            l.text("The wait is over. Select the same folder to continue.", "Ожидание завершено. Выберите ту же папку, чтобы продолжить.")),
+        Some(LocalFolderImportError::PendingIndex {files, reason, index_unverified}) => {
+            let text = upload_error(m, reason.as_ref());
+            format!("{} {files}. {} {text}", l.text("Files with saved receipts:", "Файлов с сохранёнными квитанциями:"),
+                if *index_unverified { l.text("Catalog update not confirmed. Refresh and select the same folder to recover them.", "Запись каталога не подтверждена. Обновите диск и выберите ту же папку для восстановления.") }
+                else { l.text("Not indexed yet. After the wait, select the same folder to recover them.", "Пока не в каталоге. После ожидания выберите ту же папку для восстановления.") })
+        },
+        Some(LocalFolderImportError::AtFile {number,total,reason}) => {
+            let text = upload_error(m, reason.as_ref());
+            format!("{} {number}/{total}: {text}", l.text("File", "Файл"))
+        }
         Some(LocalFolderImportError::TransferNotSent) => l
             .text(
                 "The current file was not sent. Earlier confirmed files were preserved.",
@@ -2552,20 +2575,31 @@ async fn io_action(
             let result = if m.frame.mode.is_telegram() {
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
                 session
-                    .upload_folder_with_progress(
-                        tree,
-                        folder.as_deref(),
-                        |file, total, part, parts| {
-                            progress(
-                                out,
-                                format!(
-                                    "{} {file}/{total} · {} {part}/{parts}",
-                                    l.text("Uploading file", "Загрузка файла"),
-                                    l.text("part", "часть")
-                                ),
-                            );
-                        },
-                    )
+                    .upload_folder_events(tree, folder.as_deref(), |event| {
+                        use re_teledrive::native_session::FolderProgress;
+                        let message = match event {
+                            FolderProgress::File {
+                                number,
+                                total,
+                                part,
+                                parts,
+                            } => format!(
+                                "{} {number}/{total} · {} {part}/{parts}",
+                                l.text("Uploading file", "Загрузка файла"),
+                                l.text("part", "часть")
+                            ),
+                            FolderProgress::WaitToIndex { seconds, files } => format!(
+                                "{} {seconds} {}. {} {files}.",
+                                l.text("Telegram wait:", "Пауза Telegram:"),
+                                l.text("sec", "сек"),
+                                l.text(
+                                    "Receipts saved; waiting to update the folder:",
+                                    "Квитанции сохранены; ждём обновления папки:"
+                                )
+                            ),
+                        };
+                        progress(out, message);
+                    })
                     .await
             } else {
                 progress(out, l.text("Copying the folder…", "Копируем папку…").into());

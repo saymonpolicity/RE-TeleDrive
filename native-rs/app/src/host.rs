@@ -1151,7 +1151,7 @@ impl App {
         // need not consume staging disk just to discover insufficient catalog room.
         if let Some(scope) = scope.as_mut() {
             let (batch, _) = plan.stage_remote(&self.profile).await?;
-            let outcome = self.publish_upload(batch, scope, |_, _, _, _| {}).await?;
+            let outcome = self.publish_upload(batch, scope, |_| {}).await?;
             if outcome.recovered != 0 {
                 return Ok(json!({"ok":true,"recovered":true,"id":id,"size":expected}));
             }
@@ -1184,7 +1184,7 @@ impl App {
         &mut self,
         tree: LocalFolderTree,
         folder_id: Option<&str>,
-        progress: impl FnMut(usize, usize, u64, u64) + Send,
+        progress: impl FnMut(native_folder::FolderProgress) + Send,
     ) -> Result<LocalFolderImportReport, E> {
         if !self.can_native_upload() || !self.native_write_allows("create_folder") {
             return Err("remote folder upload unavailable".into());
@@ -1266,7 +1266,7 @@ impl App {
         &mut self,
         mut batch: native_folder::UploadBatch,
         scope: &mut upload_resume::ContextState,
-        mut progress: impl FnMut(usize, usize, u64, u64) + Send,
+        mut progress: impl FnMut(native_folder::FolderProgress) + Send,
     ) -> Result<LocalFolderImportReport, E> {
         let id = self.channel.as_ref().ok_or("no channel")?.id;
         batch.prepare(id)?;
@@ -1274,6 +1274,7 @@ impl App {
         self.check_upload_capacity(&batch, scope).await?;
         let mut completed = LocalFolderImportReport::default();
         let mut attempted = 0usize;
+        let mut completed_attempts = 0usize;
         for checkpoint in batch.checkpoints()? {
             let result: Result<LocalFolderImportReport, E> = async {
                 self.recheck_upload_catalog().await?;
@@ -1287,61 +1288,91 @@ impl App {
                 if t.account_identity().await?.id != scope.account() {
                     return Err(LocalFolderImportError::RemoteUnverified.into());
                 }
-                self.loaded = false;
                 let before = scope.recovered();
                 let before_conflicts = scope.conflicts();
-                let (added, skipped) = checkpoint
-                    .send_checked(
+                let delivery = checkpoint
+                    .send_prefix(
                         native_folder::DOCUMENT_BYTES,
                         async |row, path, part, digest| {
                             if part.index == 0 {
                                 attempted += 1;
                             }
-                            progress(attempted, total, part.index + 1, part.count);
+                            progress(native_folder::FolderProgress::File {
+                                number: attempted,
+                                total,
+                                part: part.index + 1,
+                                parts: part.count,
+                            });
                             scope.deliver(t, c, row, path, part, digest).await
                         },
                     )
-                    .await?;
+                    .await;
+                // visit includes source preparation failures that never called deliver.
+                let stopped_at = completed_attempts + delivery.visited;
+                completed_attempts = stopped_at;
+                let stopped_send = delivery.stop.is_some();
+                let conflicts = scope.conflicts() - before_conflicts;
                 let mut counts = LocalFolderImportReport {
-                    unverified: skipped - (scope.conflicts() - before_conflicts),
-                    conflicts: scope.conflicts() - before_conflicts,
+                    unverified: delivery.skipped.saturating_sub(conflicts),
+                    conflicts,
                     recovered: scope.recovered() - before,
                     ..Default::default()
                 };
-                if added.is_empty() {
-                    self.loaded = true;
-                    return Ok(counts);
-                }
-                let c = crate::commit::owned_native_channel(t, id)
-                    .await
-                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
-                if t.account_identity()
-                    .await
-                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?
-                    .id
-                    != scope.account()
-                {
-                    return Err(LocalFolderImportError::RemoteUnverified.into());
-                }
-                let mut next = self.files.clone();
-                for r in &added {
-                    if r.is_dir() {
+                let (added, stop) = delivery
+                    .finish(
+                        async |seconds, files| {
+                            progress(native_folder::FolderProgress::WaitToIndex { seconds, files });
+                            tokio::time::sleep(Duration::from_secs(seconds)).await;
+                        },
+                        async |rows| {
+                            // Revalidate complete base + original scope after transfer (and
+                            // after any cooldown), then use the normal checked COW publish.
+                            if stopped_send {
+                                self.recheck_upload_catalog().await?;
+                            }
+                            let t = self.telegram.as_ref().ok_or("not connected")?;
+                            let c = crate::commit::owned_native_channel(t, id).await?;
+                            if t.account_identity().await?.id != scope.account() {
+                                return Err(LocalFolderImportError::RemoteUnverified.into());
+                            }
+                            let mut next = self.files.clone();
+                            next.extend_from_slice(rows);
+                            self.loaded = false; // only an attempted index write makes our head unknown
+                            self.snapshot =
+                                crate::commit::save(t, &c, &self.snapshot, &next).await?;
+                            self.files = next;
+                            self.loaded = true;
+                            scope.committed(rows);
+                            Ok(())
+                        },
+                    )
+                    .await;
+                for row in added {
+                    if row.is_dir() {
                         counts.folders += 1;
                     } else {
                         counts.files += 1;
                         counts.bytes = counts
                             .bytes
-                            .checked_add(r.number("size"))
+                            .checked_add(row.number("size"))
                             .ok_or("byte count overflow")?;
                     }
                 }
-                next.extend_from_slice(&added);
-                self.snapshot = crate::commit::save(t, &c, &self.snapshot, &next)
-                    .await
-                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
-                scope.committed(&added);
-                self.files = next;
-                self.loaded = true;
+                if let Some(reason) = stop {
+                    // Report catalog-confirmed rows, separately from durable receipts.
+                    completed.files += counts.files;
+                    completed.folders += counts.folders;
+                    let reason = if stopped_send && stopped_at != 0 {
+                        LocalFolderImportError::AtFile {
+                            number: stopped_at,
+                            total,
+                            reason: Box::new(reason),
+                        }
+                    } else {
+                        reason
+                    };
+                    return Err(reason.into());
+                }
                 Ok(counts)
             }
             .await;

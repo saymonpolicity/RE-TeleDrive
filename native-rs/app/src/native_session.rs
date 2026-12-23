@@ -5,9 +5,9 @@ mod native_download;
 #[path = "native_folder.rs"]
 pub(crate) mod native_folder;
 pub use native_folder::{
-    LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LocalFolderEntry, LocalFolderImportError,
-    LocalFolderImportReport, LocalFolderTree, MAX_SELECTION_METADATA, SelectedSource,
-    valid_local_folder_component,
+    FolderProgress, LOCAL_FOLDER_MAX_DEPTH, LOCAL_FOLDER_MAX_ENTRIES, LocalFolderEntry,
+    LocalFolderImportError, LocalFolderImportReport, LocalFolderTree, MAX_SELECTION_METADATA,
+    SelectedSource, valid_local_folder_component,
 };
 #[cfg(feature = "native-thumbnails")]
 #[path = "native_thumbnail.rs"]
@@ -531,7 +531,28 @@ impl Session {
         &mut self,
         tree: LocalFolderTree,
         folder_id: Option<&str>,
-        progress: impl FnMut(usize, usize, u64, u64) + Send,
+        mut progress: impl FnMut(usize, usize, u64, u64) + Send,
+    ) -> Result<LocalFolderImportReport, SessionError> {
+        self.upload_folder_events(tree, folder_id, |event| {
+            if let FolderProgress::File {
+                number,
+                total,
+                part,
+                parts,
+            } = event
+            {
+                progress(number, total, part, parts);
+            }
+        })
+        .await
+    }
+
+    /// Also reports when catalog publication is paused to honor a server cooldown.
+    pub async fn upload_folder_events(
+        &mut self,
+        tree: LocalFolderTree,
+        folder_id: Option<&str>,
+        progress: impl FnMut(FolderProgress) + Send,
     ) -> Result<LocalFolderImportReport, SessionError> {
         self.app
             .native_upload_folder(tree, folder_id, progress)

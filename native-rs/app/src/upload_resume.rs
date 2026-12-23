@@ -164,7 +164,8 @@ trait Documents: Sync {
 const OPEN_HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const VERIFY_DOC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const VERIFY_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-const VERIFY_CHUNK_SIZE: usize = 64;
+const VERIFY_CHUNK_SIZE: usize = re_teledrive_telegram::VERIFY_BATCH_LIMIT;
+const VERIFY_BATCH_PACING: std::time::Duration = std::time::Duration::from_millis(350);
 const HASH_CONCURRENCY: usize = 4;
 
 fn unwrap_folder_error(err: &LocalFolderImportError) -> &LocalFolderImportError {
@@ -1206,9 +1207,10 @@ impl ContextState {
         let Some(candidate) = messages.into_iter().find(|m| {
             !self.referenced.contains(&m.id)
                 && m.text.trim() == caption
-                && m.file
-                    .as_ref()
-                    .is_some_and(|f| f.name == document && f.size == part.size)
+                && m.file.as_ref().is_some_and(|f| {
+                    re_teledrive_telegram::document_name_matches(&document, &f.name)
+                        && f.size == part.size
+                })
         }) else {
             return Ok(None);
         };
@@ -1405,6 +1407,9 @@ impl App {
                         started.elapsed().as_millis()
                     );
                 });
+                if checked < total {
+                    tokio::time::sleep(VERIFY_BATCH_PACING).await;
+                }
             }
             crate::diag::info("upload", |b| {
                 use std::fmt::Write as _;

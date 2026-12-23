@@ -153,6 +153,12 @@ impl Error {
                 | "protected or mismatched document or caption"
                 | "unverified storage document",
             ) => Some("DOCUMENT_RESPONSE_MISMATCH"),
+            Error::Invalid("document media required") => Some("DOCUMENT_NOT_MEDIA"),
+            Error::Invalid("protected message flags rejected") => Some("DOCUMENT_RAW_FLAG"),
+            Error::Invalid("protected or missing document") => Some("DOCUMENT_MEDIA_FLAG"),
+            Error::Invalid("document size mismatch") => Some("DOCUMENT_SIZE_MISMATCH"),
+            Error::Invalid("document filename mismatch") => Some("DOCUMENT_NAME_MISMATCH"),
+            Error::Invalid("document caption mismatch") => Some("DOCUMENT_CAPTION_MISMATCH"),
             _ => None,
         }
     }
@@ -303,47 +309,95 @@ fn comparison_raw(raw: &tl::types::Message) -> bool {
         && !raw.paid_suggested_post_ton
         && !raw.video_processing_pending
 }
-fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, size: u64) -> bool {
-    if raw.ttl_seconds.is_some() || raw.nopremium || raw.spoiler {
+/// Returns `true` when `actual` matches `wanted`, allowing Telegram's
+/// server-side truncation of long filenames (>60 characters) while still
+/// requiring exact equality for normal names.
+pub fn document_name_matches(wanted: &str, actual: &str) -> bool {
+    if actual.is_empty() || actual.contains(['/', '\\', '\0']) {
         return false;
     }
+    if actual == wanted {
+        return true;
+    }
+    if wanted.len() > 60 && actual.len() < wanted.len() && actual.chars().count() >= 16 {
+        if wanted.starts_with(actual) {
+            return true;
+        }
+        if let (Some((w_stem, w_ext)), Some((a_stem, a_ext))) =
+            (wanted.rsplit_once('.'), actual.rsplit_once('.'))
+            && a_ext.eq_ignore_ascii_case(w_ext)
+        {
+            let trimmed = a_stem.trim_end_matches(['_', '-', '.', ' ']);
+            if trimmed.chars().count() >= 12 && w_stem.starts_with(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn comparison_doc_checked(
+    raw: &tl::types::MessageMediaDocument,
+    name: Option<&str>,
+    size: u64,
+) -> Result<()> {
+    if raw.ttl_seconds.is_some() || raw.nopremium || raw.spoiler {
+        return Err(Error::Invalid("protected or missing document"));
+    }
     let Some(tl::enums::Document::Document(doc)) = raw.document.as_ref() else {
-        return false;
+        return Err(Error::Invalid("protected or missing document"));
     };
     if doc.id == 0 || u64::try_from(doc.size).ok() != Some(size) {
-        return false;
+        return Err(Error::Invalid("document size mismatch"));
     }
     let mut names = doc.attributes.iter().filter_map(|a| match a {
         tl::enums::DocumentAttribute::Filename(f) => Some(f.file_name.as_str()),
         _ => None,
     });
     let Some(actual) = names.next() else {
-        return false;
+        return Err(Error::Invalid("document filename mismatch"));
     };
-    !actual.is_empty()
-        && !actual.contains(['/', '\\', '\0'])
-        && names.next().is_none()
-        && name.is_none_or(|wanted| wanted == actual)
+    if actual.is_empty()
+        || actual.contains(['/', '\\', '\0'])
+        || names.next().is_some()
+        || !name.is_none_or(|wanted| document_name_matches(wanted, actual))
+    {
+        return Err(Error::Invalid("document filename mismatch"));
+    }
+    Ok(())
+}
+#[cfg(test)]
+fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, size: u64) -> bool {
+    comparison_doc_checked(raw, name, size).is_ok()
 }
 // A candidate for recovery is bound to the exact caption bytes, not merely
 // the immutable document. An edit/move can change its logical source path
 // without changing the underlying document or message IDs.
+fn comparison_message_checked(
+    raw: &tl::types::Message,
+    name: Option<&str>,
+    size: u64,
+    caption: Option<&str>,
+) -> Result<Document> {
+    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
+        return Err(Error::Invalid("document media required"));
+    };
+    if !comparison_raw(raw) {
+        return Err(Error::Invalid("protected message flags rejected"));
+    }
+    comparison_doc_checked(doc, name, size)?;
+    if !caption.is_none_or(|expected| expected == raw.message) {
+        return Err(Error::Invalid("document caption mismatch"));
+    }
+    Ok(Document::from_raw_media(doc.clone()))
+}
+#[cfg(test)]
 fn comparison_message(
     raw: &tl::types::Message,
     name: Option<&str>,
     size: u64,
     caption: Option<&str>,
 ) -> Option<Document> {
-    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
-        return None;
-    };
-    if !comparison_raw(raw)
-        || !comparison_doc(doc, name, size)
-        || !caption.is_none_or(|expected| expected == raw.message)
-    {
-        return None;
-    }
-    Some(Document::from_raw_media(doc.clone()))
+    comparison_message_checked(raw, name, size, caption).ok()
 }
 fn comparison_identity(
     c: &StorageChannel,
@@ -373,9 +427,7 @@ fn comparison_identity(
     let tl::enums::Message::Message(raw) = &m.raw else {
         return Err(Error::Invalid("ordinary document required"));
     };
-    let d = comparison_message(raw, name, size, caption).ok_or(Error::Invalid(
-        "protected or mismatched document or caption",
-    ))?;
+    let d = comparison_message_checked(raw, name, size, caption)?;
     let receipt = OrdinaryDocumentId {
         message_id: id,
         document_id: d.id(),
@@ -1336,6 +1388,70 @@ mod tests {
         assert!(!Error::Protocol(rpc(420, "FLOOD_WAIT", Some(12))).is_transient_upload_error());
         assert!(!Error::Invalid("staged file changed").is_transient_upload_error());
     }
+    #[test]
+    fn document_name_matches_accepts_only_long_name_truncation() {
+        let long = "a_very_long_camera_export_filename_with_many_characters_0123456789_abcdef_987654321.jpeg";
+        assert!(long.len() > 60);
+        // Exact match
+        assert!(document_name_matches(long, long));
+        // Plain prefix truncation
+        assert!(document_name_matches(long, &long[..60]));
+        // Extension-preserving truncation with trailing separator trimmed
+        let ext_trunc =
+            "a_very_long_camera_export_filename_with_many_characters_0123_.jpeg";
+        assert!(document_name_matches(long, ext_trunc));
+        // Wrong extension
+        assert!(!document_name_matches(
+            long,
+            "a_very_long_camera_export_filename_with_many_characters_0123.png"
+        ));
+        // Too short prefix
+        assert!(!document_name_matches(long, "a_very_long.jpeg"));
+        // Unrelated long-ish name
+        assert!(!document_name_matches(
+            long,
+            "completely_different_filename_with_enough_chars_012345.jpeg"
+        ));
+        // Short name must match exactly
+        assert!(!document_name_matches("photo.jpeg", "photo.jpg"));
+        assert!(!document_name_matches("short_file_name_1234.jpeg", "short_file_name_123.jpeg"));
+        // Reject path separators
+        assert!(!document_name_matches(long, "sub/a_very_long_camera_export.jpeg"));
+        assert!(!document_name_matches(long, ""));
+    }
+
+    #[test]
+    fn comparison_mismatch_diagnostics_report_granular_codes() {
+        assert_eq!(
+            Error::Invalid("document media required").upload_diagnostic(),
+            Some("DOCUMENT_NOT_MEDIA")
+        );
+        assert_eq!(
+            Error::Invalid("protected message flags rejected").upload_diagnostic(),
+            Some("DOCUMENT_RAW_FLAG")
+        );
+        assert_eq!(
+            Error::Invalid("protected or missing document").upload_diagnostic(),
+            Some("DOCUMENT_MEDIA_FLAG")
+        );
+        assert_eq!(
+            Error::Invalid("document size mismatch").upload_diagnostic(),
+            Some("DOCUMENT_SIZE_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("document filename mismatch").upload_diagnostic(),
+            Some("DOCUMENT_NAME_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("document caption mismatch").upload_diagnostic(),
+            Some("DOCUMENT_CAPTION_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("ordinary document required").upload_diagnostic(),
+            Some("DOCUMENT_RESPONSE_MISMATCH")
+        );
+    }
+
     #[test]
     fn preserves_telegram_wait_and_does_not_retry_auth() {
         assert!(

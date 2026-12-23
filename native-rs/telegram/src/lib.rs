@@ -11,7 +11,7 @@ pub use channel::{
 };
 pub use files::{
     DocumentVerifyRequest, OrdinaryDocumentId, RemoteFile, UploadAttemptError, VERIFY_BATCH_LIMIT,
-    validate_range,
+    document_name_matches, validate_range,
 };
 pub use re_teledrive_transfer::{Config as DownloadConfig, Control as DownloadControl};
 pub use session::{AccountIdentity, LoginState, QrState, Telegram, prepare_session_directory};

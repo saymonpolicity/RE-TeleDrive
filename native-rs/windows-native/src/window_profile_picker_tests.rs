@@ -33,7 +33,7 @@ fn current_profile_is_checked_but_cannot_open_and_only_first_free_slot_is_offere
     let list = themed_rows(&rows);
     assert_eq!(list.iter().filter(|row| row.selected).count(), 1);
     assert!(list[0].selected && !list[0].enabled);
-    assert!(list[3].divider_before && list[4].divider_before);
+    assert!(list.iter().all(|row| row.icon.is_none() && !row.divider_before));
     assert_eq!(list[1].label, "Профиль Telegram 1 · Saved label");
 }
 

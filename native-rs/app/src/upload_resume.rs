@@ -171,8 +171,17 @@ fn diag_error_code(err: &E) -> &'static str {
     if let Some(tg) = err.downcast_ref::<re_teledrive_telegram::Error>() {
         return tg.upload_diagnostic().unwrap_or("telegram_error");
     }
-    if err.downcast_ref::<LocalFolderImportError>().is_some() {
-        return "folder_import_error";
+    if let Some(folder) = err.downcast_ref::<LocalFolderImportError>() {
+        return match folder {
+            LocalFolderImportError::RemoteUnverified => "folder_remote_unverified",
+            LocalFolderImportError::TransferNotSent => "folder_not_sent",
+            LocalFolderImportError::ReceiptUnavailable => "folder_receipt_unavailable",
+            LocalFolderImportError::Wait { .. } => "folder_wait",
+            LocalFolderImportError::Partial { .. } => "folder_partial",
+            LocalFolderImportError::PendingIndex { .. } => "folder_pending_index",
+            LocalFolderImportError::PublicationUnverified => "folder_pub_unverified",
+            _ => "folder_other",
+        };
     }
     "other"
 }
@@ -436,6 +445,8 @@ impl ContextState {
         self.compare_existing_with(&OwnedDocuments { t, c }, row, digest)
             .await
     }
+}
+
 struct TrustedPart {
     message_id: i32,
     name: String,

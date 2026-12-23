@@ -872,3 +872,34 @@ fn all_view_projects_2107_mixed_files_and_two_subfolders_without_truncation() {
     assert_eq!(m.frame.rows.len(), 1);
     assert_eq!(m.frame.rows[0].name, "two");
 }
+
+#[test]
+fn interrupted_upload_notice_distinguishes_published_from_receipted_files() {
+    use crate::state::{Language, Model};
+    use re_teledrive::native_session::LocalFolderImportError as U;
+    let mut model = Model::new(Mode::TelegramWritable);
+    model.frame.language = Language::Russian;
+    let err = U::Partial {
+        files: 0,
+        folders: 3,
+        reason: Box::new(U::AtFile {
+            number: 17,
+            total: 2107,
+            reason: Box::new(U::PendingIndex {
+                files: 16,
+                index_unverified: false,
+                reason: Box::new(U::Wait { seconds: 91 }),
+            }),
+        }),
+    };
+    let notice = super::upload_error(&mut model, &err);
+    for part in [
+        "Подтверждено файлов: 0",
+        "папок: 3",
+        "17/2107",
+        "квитанциями: 16",
+        "91",
+    ] {
+        assert!(notice.contains(part), "{notice}");
+    }
+}

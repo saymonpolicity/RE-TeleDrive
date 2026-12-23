@@ -184,7 +184,7 @@ async fn checkpointed_130_file_upload_restart_never_resends_accepted_documents()
         Some(&LocalFolderImportError::RemoteUnverified)
     );
     // The pending file was accepted remotely, yet none of this checkpoint
-    // could be published. Previously published rows remain the complete head.
+    // was published in this simulated stop *before* prefix settlement. Previously published rows remain the complete head.
     assert_eq!(
         flatten(&snapshot).iter().filter(|r| !r.is_dir()).count(),
         64
@@ -336,4 +336,190 @@ async fn checkpointed_130_file_upload_restart_never_resends_accepted_documents()
         indexes.posts,
         indexes.anchors
     );
+}
+
+// Public 0.3.0 showed the folder index but no payload rows on an early stop.
+// Use the same prefix settlement operation as the host, not a counter-only fake.
+#[tokio::test]
+async fn interrupted_first_checkpoint_publishes_sixteen_without_resending_after_restart() {
+    for (attempt, wait, uncertain) in [
+        (Attempt::LostReply, false, true),
+        (Attempt::Flood, true, false),
+        (Attempt::NotSent, false, false),
+    ] {
+        let (tmp, profile, _) = fixture(b"unused");
+        let sources = tmp.path().join("photos");
+        fs::create_dir(&sources).unwrap();
+        for i in 0..FILES {
+            fs::write(sources.join(i.to_string()), selected_bytes(i)).unwrap();
+        }
+        let channel = CHANNEL.to_string();
+        let mut attempts = vec![Attempt::Accept; 16];
+        attempts.push(attempt);
+        let net = FakeNetwork::with_attempts(&attempts);
+        let mut indexes = IndexFixture::empty();
+        let mut base = cat::current_write_snapshot(&indexes.rows).unwrap();
+        let mut state = open(&profile, HashMap::new(), false);
+        let plan =
+            native_folder::resume_plan(&[], None, select_all(&sources), 1, &channel).unwrap();
+        let (mut batch, _) = plan.stage_remote(&profile).await.unwrap();
+        batch.prepare(CHANNEL).unwrap();
+        let mut checkpoints = batch.checkpoints().unwrap().into_iter();
+        let dirs = checkpoints
+            .next()
+            .unwrap()
+            .send_prefix(native_folder::DOCUMENT_BYTES, async |_, _, _, _| {
+                panic!("directory must not send a file")
+            })
+            .await;
+        publish(&mut indexes, &mut base, &mut state, dirs.added).await;
+        assert!(flatten(&base).iter().all(|row| row.is_dir()));
+
+        let elapsed = std::cell::Cell::new(0u64);
+        let delivered = checkpoints
+            .next()
+            .unwrap()
+            .send_prefix(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+                // Synthetic clock: the seventeenth operation at around one minute.
+                elapsed.set(elapsed.get() + 3500);
+                state.deliver_with(&net, r, p, part, d).await
+            })
+            .await;
+        assert_eq!(elapsed.get(), 59_500);
+        assert_eq!(delivered.visited, 17);
+        assert_eq!(delivered.added.len(), 16);
+        let expected_stop = if wait {
+            LocalFolderImportError::WaitElapsed { seconds: 7 }
+        } else if uncertain {
+            LocalFolderImportError::RemoteUnverified
+        } else {
+            LocalFolderImportError::TransferNotSent
+        };
+        let (committed, stop) = delivered
+            .finish(
+                async |seconds, n| {
+                    assert!(wait);
+                    assert_eq!((seconds, n), (7, 16));
+                    elapsed.set(elapsed.get() + 1000 * seconds);
+                },
+                async |rows| {
+                    assert_eq!(
+                        elapsed.get(),
+                        59_500 + if wait { 7000 } else { 0 },
+                        "no catalog traffic during a server wait"
+                    );
+                    publish(&mut indexes, &mut base, &mut state, rows.to_vec()).await;
+                    Ok(())
+                },
+            )
+            .await;
+        assert_eq!(stop, Some(expected_stop));
+        assert_eq!(committed.len(), 16);
+        assert_eq!(indexes.anchors, 2);
+        assert_eq!(net.log.lock().unwrap().send.len(), 17);
+        drop(state);
+        drop(checkpoints);
+
+        // New session from the real confirmed catalog + journal on disk.
+        let current =
+            flatten(&cat::current_write_snapshot(&indexes.read_index().await.unwrap()).unwrap());
+        assert_eq!(current.iter().filter(|r| !r.is_dir()).count(), 16);
+        let mut state = open(&profile, HashMap::new(), false);
+        state.committed(&current);
+        let mut plan =
+            native_folder::resume_plan(&current, None, select_all(&sources), 2, &channel).unwrap();
+        assert_eq!(plan.checks.len(), 16);
+        for check in std::mem::take(&mut plan.checks) {
+            let row = check.row.clone();
+            assert!(
+                state
+                    .compare_existing_with(&net, &row, check.local_hash().await.unwrap())
+                    .await
+                    .unwrap()
+            );
+        }
+        let (mut batch, _) = plan.stage_remote(&profile).await.unwrap();
+        batch.prepare(CHANNEL).unwrap();
+        let mut unresolved = 0;
+        for group in batch.checkpoints().unwrap() {
+            let sent = group
+                .send_prefix(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+                    state.deliver_with(&net, r, p, part, d).await
+                })
+                .await;
+            unresolved += sent.skipped;
+            let (_, stop) = sent
+                .finish(
+                    async |_, _| panic!("unexpected second wait"),
+                    async |rows| {
+                        publish(&mut indexes, &mut base, &mut state, rows.to_vec()).await;
+                        Ok(())
+                    },
+                )
+                .await;
+            assert!(stop.is_none());
+        }
+        let log = net.log.lock().unwrap();
+        assert_eq!(unresolved, usize::from(uncertain));
+        assert_eq!(log.documents.len(), FILES);
+        assert_eq!(log.send.len(), FILES + usize::from(!uncertain));
+        assert_eq!(
+            flatten(&base).iter().filter(|r| !r.is_dir()).count(),
+            FILES - usize::from(uncertain)
+        );
+        assert!(
+            log.send[..16]
+                .iter()
+                .all(|(n, _)| log.send.iter().filter(|(x, _)| x == n).count() == 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefix_index_deferred_for_long_wait_and_never_claimed_on_failed_publish() {
+    for (reason, calls) in [
+        (LocalFolderImportError::Wait { seconds: 5400 }, 0),
+        (LocalFolderImportError::RemoteUnverified, 1),
+    ] {
+        let deliver = native_folder::CheckpointDelivery {
+            added: vec![row("synthetic", 4)],
+            skipped: 0,
+            stop: Some(reason.clone()),
+            visited: 2,
+        };
+        let mut attempts = 0;
+        let (accepted, stopped) = deliver
+            .finish(
+                async |_, _| panic!("no short wait expected"),
+                async |_| {
+                    attempts += 1;
+                    Err("synthetic catalog refused".into())
+                },
+            )
+            .await;
+        assert!(accepted.is_empty());
+        assert_eq!(attempts, calls);
+        assert_eq!(
+            stopped,
+            Some(LocalFolderImportError::PendingIndex {
+                files: 1,
+                reason: Box::new(reason),
+                index_unverified: calls != 0
+            })
+        );
+    }
+    assert_eq!(wait_seconds(Duration::from_millis(1)), 1);
+    assert_eq!(wait_seconds(Duration::from_millis(1100)), 2);
+}
+
+#[test]
+fn diagnostics_keep_the_stage_but_never_the_private_source_or_remote_text() {
+    let err = re_teledrive_telegram::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "synthetic private source name must never escape",
+    ));
+    let msg = transport_detail(&err, LocalFolderImportError::TransferNotSent).to_string();
+    assert!(msg.contains("IO_TIMEOUT"));
+    assert!(!msg.contains("private"));
+    assert!(msg.contains("not sent"));
 }

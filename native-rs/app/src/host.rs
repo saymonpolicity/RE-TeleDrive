@@ -87,6 +87,27 @@ const NATIVE_WRITE_VERIFY_LIMIT: Duration = Duration::from_secs(25);
 const NATIVE_UPLOAD_VERIFY_LIMIT: Duration = Duration::from_secs(120);
 const UPLOAD_PACING: Duration = Duration::from_millis(350);
 const COOLDOWN_MARGIN: Duration = Duration::from_millis(300);
+const COUNTDOWN_STEP_SECS: u64 = 5;
+
+fn countdown_steps(seconds: u64) -> Vec<u64> {
+    let mut steps = Vec::new();
+    let mut remaining = seconds;
+    while remaining > 0 {
+        steps.push(remaining);
+        remaining = remaining.saturating_sub(COUNTDOWN_STEP_SECS);
+    }
+    steps
+}
+
+async fn sleep_countdown(seconds: u64, margin: Duration, mut on_tick: impl FnMut(u64)) {
+    for remaining in countdown_steps(seconds) {
+        on_tick(remaining);
+        tokio::time::sleep(Duration::from_secs(remaining.min(COUNTDOWN_STEP_SECS))).await;
+    }
+    if !margin.is_zero() {
+        tokio::time::sleep(margin).await;
+    }
+}
 fn folder(files: &[cat::TeleFile], req: &Value) -> Result<String, E> {
     if req["folderId"].is_null() {
         return Ok("/".into());
@@ -1419,13 +1440,21 @@ impl App {
                                 && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
                             {
                                 flood_attempts += 1;
-                                progress(native_folder::FolderProgress::WaitToResume {
-                                    number,
-                                    total,
-                                    seconds,
+                                crate::diag::warn("upload", |b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(
+                                        b,
+                                        "event=recheck_wait file={number} total={total} seconds={seconds} attempt={flood_attempts}"
+                                    );
                                 });
-                                tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN)
-                                    .await;
+                                sleep_countdown(seconds, COOLDOWN_MARGIN, |rem| {
+                                    progress(native_folder::FolderProgress::WaitToResume {
+                                        number,
+                                        total,
+                                        seconds: rem,
+                                    });
+                                })
+                                .await;
                                 continue;
                             }
                             return Err(LocalFolderImportError::Wait { seconds }.into());
@@ -1433,6 +1462,13 @@ impl App {
                         if transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES {
                             let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
                             transient_attempts += 1;
+                            crate::diag::warn("upload", |b| {
+                                use std::fmt::Write as _;
+                                let _ = write!(
+                                    b,
+                                    "event=recheck_retry file={number} total={total} attempt={transient_attempts} seconds={seconds}"
+                                );
+                            });
                             progress(native_folder::FolderProgress::Retrying {
                                 number,
                                 total,
@@ -1499,13 +1535,21 @@ impl App {
                             && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
                         {
                             flood_attempts += 1;
-                            progress(native_folder::FolderProgress::WaitToResume {
-                                number,
-                                total,
-                                seconds,
+                            crate::diag::warn("upload", |b| {
+                                use std::fmt::Write as _;
+                                let _ = write!(
+                                    b,
+                                    "event=capacity_wait file={number} total={total} seconds={seconds} attempt={flood_attempts}"
+                                );
                             });
-                            tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN)
-                                .await;
+                            sleep_countdown(seconds, COOLDOWN_MARGIN, |rem| {
+                                progress(native_folder::FolderProgress::WaitToResume {
+                                    number,
+                                    total,
+                                    seconds: rem,
+                                });
+                            })
+                            .await;
                             continue;
                         }
                         return Err(LocalFolderImportError::Wait { seconds }.into());
@@ -1518,6 +1562,13 @@ impl App {
                     if transient && transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES {
                         let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
                         transient_attempts += 1;
+                        crate::diag::warn("upload", |b| {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                b,
+                                "event=capacity_retry file={number} total={total} attempt={transient_attempts} seconds={seconds}"
+                            );
+                        });
                         progress(native_folder::FolderProgress::Retrying {
                             number,
                             total,
@@ -1640,7 +1691,7 @@ impl App {
                             let part_started = std::time::Instant::now();
                             let sent = scope
                                 .deliver_resilient(t, c, row, path, part, digest, async |pause| {
-                                    let event = match pause {
+                                    match pause {
                                         upload_resume::RetryPause::FloodWait { seconds } => {
                                             crate::diag::warn("upload", |b| {
                                                 use std::fmt::Write as _;
@@ -1649,11 +1700,16 @@ impl App {
                                                     "event=pause_wait file={current_file} total={total} seconds={seconds}"
                                                 );
                                             });
-                                            native_folder::FolderProgress::WaitToResume {
-                                                number: current_file,
-                                                total,
-                                                seconds,
-                                            }
+                                            sleep_countdown(seconds, COOLDOWN_MARGIN, |rem| {
+                                                progress(
+                                                    native_folder::FolderProgress::WaitToResume {
+                                                        number: current_file,
+                                                        total,
+                                                        seconds: rem,
+                                                    },
+                                                );
+                                            })
+                                            .await;
                                         }
                                         upload_resume::RetryPause::Transient {
                                             attempt,
@@ -1667,25 +1723,16 @@ impl App {
                                                     "event=pause_retry file={current_file} total={total} attempt={attempt} max={max_attempts} seconds={seconds}"
                                                 );
                                             });
-                                            native_folder::FolderProgress::Retrying {
+                                            progress(native_folder::FolderProgress::Retrying {
                                                 number: current_file,
                                                 total,
                                                 attempt,
                                                 max_attempts,
                                                 seconds,
-                                            }
+                                            });
+                                            tokio::time::sleep(Duration::from_secs(seconds)).await;
                                         }
-                                    };
-                                    progress(event);
-                                    let wait = match pause {
-                                        upload_resume::RetryPause::FloodWait { seconds } => {
-                                            Duration::from_secs(seconds) + COOLDOWN_MARGIN
-                                        }
-                                        upload_resume::RetryPause::Transient {
-                                            seconds, ..
-                                        } => Duration::from_secs(seconds),
-                                    };
-                                    tokio::time::sleep(wait).await;
+                                    }
                                 })
                                 .await?;
                             let outcome = if sent.is_none() {
@@ -1811,15 +1858,24 @@ impl App {
                                                         < upload_resume::MAX_FLOOD_RETRIES
                                                 {
                                                     flood_attempts += 1;
-                                                    emit(
-                                                        native_folder::FolderProgress::WaitToIndex {
-                                                            seconds,
-                                                            files: file_rows,
+                                                    crate::diag::warn("upload", |b| {
+                                                        use std::fmt::Write as _;
+                                                        let _ = write!(
+                                                            b,
+                                                            "event=catalog_save_wait files={file_rows} seconds={seconds} attempt={flood_attempts}"
+                                                        );
+                                                    });
+                                                    sleep_countdown(
+                                                        seconds,
+                                                        COOLDOWN_MARGIN,
+                                                        |rem| {
+                                                            emit(
+                                                                native_folder::FolderProgress::WaitToIndex {
+                                                                    seconds: rem,
+                                                                    files: file_rows,
+                                                                },
+                                                            );
                                                         },
-                                                    );
-                                                    tokio::time::sleep(
-                                                        Duration::from_secs(seconds)
-                                                            + COOLDOWN_MARGIN,
                                                     )
                                                     .await;
                                                     continue;
@@ -1834,6 +1890,13 @@ impl App {
                                                 let seconds = upload_resume::TRANSIENT_BACKOFF_SECS
                                                     [transient_attempts];
                                                 transient_attempts += 1;
+                                                crate::diag::warn("upload", |b| {
+                                                    use std::fmt::Write as _;
+                                                    let _ = write!(
+                                                        b,
+                                                        "event=catalog_save_retry files={file_rows} attempt={transient_attempts} seconds={seconds}"
+                                                    );
+                                                });
                                                 emit(native_folder::FolderProgress::Retrying {
                                                     number: stopped_at.min(total),
                                                     total,
@@ -2505,5 +2568,13 @@ mod route_tests {
             bounded_auth(Duration::ZERO, std::future::pending::<Result<bool, ()>>()).await,
             None
         );
+    }
+
+    #[test]
+    fn countdown_steps_ticks_every_five_seconds_down_to_zero() {
+        assert_eq!(countdown_steps(0), Vec::<u64>::new());
+        assert_eq!(countdown_steps(3), vec![3]);
+        assert_eq!(countdown_steps(12), vec![12, 7, 2]);
+        assert_eq!(countdown_steps(10), vec![10, 5]);
     }
 }

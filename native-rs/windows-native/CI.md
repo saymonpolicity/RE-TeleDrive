@@ -1,6 +1,6 @@
 # Native Windows build and verification
 
-The **RE-TeleDrive native Windows x64** workflow watches the `folio-native` branch
+The **RE-TeleDrive native Windows x64** workflow watches the `main` branch
 only. It uses `windows-2022`, pins the Rust MSVC host at 1.100.1, and builds
 `re-teledrive-native` for `x86_64-pc-windows-msvc` with its own Cargo manifest and
 lock. It does not build the old Tauri or web front end. Relevant workspace and
@@ -21,7 +21,7 @@ platform builds can coexist on `rust-port`.
    tables, a CLR image, and raw embedded HTML document markers. See Microsoft’s
    [PE format reference](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
 4. Stage exactly four files: `re-teledrive-native.exe`, `LICENSE`, `ICON-SOURCES.md` and
-   `START-RU.md`. The quickstart points to the exact matching fork commit.
+   the font license notices. Release notes link to the exact corresponding source.
 5. Launch the **staged executable** outside the repository with
    `--smoke-test --profile <absolute disposable directory>`, without Telegram
    credentials or account connection. The first process must create the profile

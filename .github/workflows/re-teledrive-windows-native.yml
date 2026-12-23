@@ -2,7 +2,7 @@ name: RE-TeleDrive native Windows x64
 
 on:
   push:
-    branches: [folio-native]
+    branches: [main, folio-native]
     paths:
       - '.github/workflows/re-teledrive-windows-native.yml'
       - 'LICENSE'
@@ -32,7 +32,7 @@ env:
 
 jobs:
   portable:
-    if: github.ref == 'refs/heads/folio-native'
+    if: github.repository == 'saymonpolicity/RE-TeleDrive' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/folio-native')
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -92,8 +92,13 @@ jobs:
               $nativeVersion.OriginalFilename -ne 're-teledrive-native.exe') {
             throw 'Windows file details do not carry the authored application name.'
           }
+          # The advertised native version and the Windows resource must agree.
+          $cargoVersion = (Get-Content 'native-rs/windows-native/Cargo.toml' | Select-String '^version = "([0-9]+[.][0-9]+[.][0-9]+)"$').Matches.Groups[1].Value
+          if (-not $cargoVersion -or "$($nativeVersion.FileMajorPart).$($nativeVersion.FileMinorPart).$($nativeVersion.FileBuildPart)" -ne $cargoVersion) {
+            throw 'Windows file version does not match the native package version.'
+          }
           $package = Join-Path $env:RUNNER_TEMP 're-teledrive-native-package'
-          python native-rs/windows-native/ci/package.py --exe "$exe" --license LICENSE --notices native-rs/windows-native/ICON-SOURCES.md --font-notices native-rs/windows-native/assets/fonts/FONT-NOTICES.txt --quickstart native-rs/windows-native/START-RU.md --out "$package" --repository "$env:GITHUB_REPOSITORY" --commit "$env:GITHUB_SHA"
+          python native-rs/windows-native/ci/package.py --exe "$exe" --license LICENSE --notices native-rs/windows-native/ICON-SOURCES.md --font-notices native-rs/windows-native/assets/fonts/FONT-NOTICES.txt --out "$package" --repository "$env:GITHUB_REPOSITORY" --commit "$env:GITHUB_SHA"
           if ($LASTEXITCODE -ne 0) { throw 'Portable native package failed.' }
 
       - name: Verify packaged Win32 resize, reopen and Telegram with isolated fixtures
@@ -933,7 +938,6 @@ jobs:
             ${{ runner.temp }}/re-teledrive-native-package/re-teledrive-native.exe
             ${{ runner.temp }}/re-teledrive-native-package/LICENSE
             ${{ runner.temp }}/re-teledrive-native-package/ICON-SOURCES.md
-            ${{ runner.temp }}/re-teledrive-native-package/START-RU.md
             ${{ runner.temp }}/re-teledrive-native-package/FONT-NOTICES.txt
           if-no-files-found: error
           include-hidden-files: false

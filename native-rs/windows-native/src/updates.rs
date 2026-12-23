@@ -14,7 +14,7 @@ use tokio_rustls::{
 };
 
 const HOST: &str = "api.github.com";
-const PATH: &str = "/repos/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml/runs?branch=folio-native&status=success&per_page=1";
+const PATH: &str = "/repos/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml/runs?branch=main&status=success&per_page=1";
 
 pub(crate) async fn latest_build() -> io::Result<u64> {
     timeout(Duration::from_secs(10), async {
@@ -75,7 +75,7 @@ async fn request_build(stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Resul
 fn parse_run(bytes: &[u8]) -> io::Result<u64> {
     let json: serde_json::Value = serde_json::from_slice(bytes)?;
     let run = &json["workflow_runs"][0];
-    if run["head_branch"] != "folio-native"
+    if run["head_branch"] != "main"
         || run["conclusion"] != "success"
         || run["path"] != ".github/workflows/re-teledrive-windows-native.yml"
     {
@@ -95,13 +95,13 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    const RUN: &str = r#"{"workflow_runs":[{"head_branch":"folio-native","conclusion":"success","path":".github/workflows/re-teledrive-windows-native.yml","run_number":61}]}"#;
+    const RUN: &str = r#"{"workflow_runs":[{"head_branch":"main","conclusion":"success","path":".github/workflows/re-teledrive-windows-native.yml","run_number":61}]}"#;
 
     #[test]
     fn incomplete_or_unrelated_runs_are_not_updates() {
         for bad in [
             RUN.replace("success", "failure"),
-            RUN.replace("folio-native", "main"),
+            RUN.replace("main", "folio-native"),
             RUN.replace("windows-native", "android"),
             RUN.replace("61", "0"),
             "{}".into(),
@@ -117,7 +117,7 @@ mod tests {
             let mut server = BufReader::new(server);
             let mut line = String::new();
             server.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("GET /repos/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml/runs?branch=folio-native&status=success&per_page=1 "));
+            assert!(line.starts_with("GET /repos/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml/runs?branch=main&status=success&per_page=1 "));
             loop {
                 line.clear();
                 assert_ne!(server.read_line(&mut line).await.unwrap(), 0);

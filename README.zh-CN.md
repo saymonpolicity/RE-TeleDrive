@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="下载构建"><img src="docs/assets/badges/builds-zh-CN.svg" width="75" height="20" alt="下载构建"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="源码"><img src="docs/assets/badges/source-zh-CN.svg" width="53" height="20" alt="源码"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Amain" title="下载构建"><img src="docs/assets/badges/builds-zh-CN.svg" width="75" height="20" alt="下载构建"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/main/native-rs" title="源码"><img src="docs/assets/badges/source-zh-CN.svg" width="53" height="20" alt="源码"></a>
   <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
 </p>
 
@@ -14,7 +14,7 @@
 
 ## Windows
 
-**Windows x64** · [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。
+**Windows x64** · [原生便携预览版](https://github.com/saymonpolicity/RE-TeleDrive/releases/latest)。使用 Rust 与 Win32/GDI 原生构建：零 WebView2 代码，无需 Chromium 运行时。
 
 如果使用其他平台，请查看[原版 TeleDrive 项目](https://github.com/senapati484/teledrive)。
 

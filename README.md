@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="Builds"><img src="docs/assets/badges/builds.svg" width="65" height="20" alt="Builds"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="Source code"><img src="docs/assets/badges/source.svg" width="68" height="20" alt="Source code"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Amain" title="Builds"><img src="docs/assets/badges/builds.svg" width="65" height="20" alt="Builds"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/main/native-rs" title="Source code"><img src="docs/assets/badges/source.svg" width="68" height="20" alt="Source code"></a>
   <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
 </p>
 
@@ -14,7 +14,7 @@ Folders, search and previews help you find files without scrolling through the c
 
 ## Windows
 
-**Windows x64** · [Portable native version](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). A native interface built with Rust and Win32/GDI: not a single line of WebView2 code, no Chromium.
+**Windows x64** · [Portable native version](https://github.com/saymonpolicity/RE-TeleDrive/releases/latest). A native interface built with Rust and Win32/GDI: not a single line of WebView2 code, no Chromium.
 
 For other platforms, see the [original TeleDrive project](https://github.com/senapati484/teledrive).
 

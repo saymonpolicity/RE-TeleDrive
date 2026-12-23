@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="https://rust-lang.org/"><img src="docs/assets/rust-badge.svg" width="59" height="20" alt="Rust"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native" title="Сборки"><img src="docs/assets/badges/builds-ru.svg" width="73" height="20" alt="Сборки"></a>
-  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/folio-native/native-rs" title="Исходный код"><img src="docs/assets/badges/source-ru.svg" width="114" height="20" alt="Исходный код"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Amain" title="Сборки"><img src="docs/assets/badges/builds-ru.svg" width="73" height="20" alt="Сборки"></a>
+  <a href="https://github.com/saymonpolicity/RE-TeleDrive/tree/main/native-rs" title="Исходный код"><img src="docs/assets/badges/source-ru.svg" width="114" height="20" alt="Исходный код"></a>
   <a href="LICENSE" title="GPL-3.0"><img src="docs/assets/badges/license.svg" width="74" height="20" alt="GPL-3.0"></a>
 </p>
 
@@ -14,7 +14,7 @@
 
 ## Windows
 
-**Windows x64** · [Портативная нативная версия](https://github.com/saymonpolicity/RE-TeleDrive/actions/workflows/re-teledrive-windows-native.yml?query=branch%3Afolio-native). Нативный интерфейс на Rust и Win32/GDI: ни строчки кода WebView2, никакого Chromium.
+**Windows x64** · [Портативная нативная версия](https://github.com/saymonpolicity/RE-TeleDrive/releases/latest). Нативный интерфейс на Rust и Win32/GDI: ни строчки кода WebView2, никакого Chromium.
 
 Для других платформ смотрите [оригинальный проект TeleDrive](https://github.com/senapati484/teledrive).
 

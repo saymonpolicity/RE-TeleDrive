@@ -2597,6 +2597,28 @@ async fn io_action(
                                     "Квитанции сохранены; ждём обновления папки:"
                                 )
                             ),
+                            FolderProgress::WaitToResume {
+                                number,
+                                total,
+                                seconds,
+                            } => format!(
+                                "{} {seconds} {} · {} {number}/{total}…",
+                                l.text("Telegram wait:", "Пауза Telegram:"),
+                                l.text("sec", "сек"),
+                                l.text("resuming file", "продолжим с файла")
+                            ),
+                            FolderProgress::Retrying {
+                                number,
+                                total,
+                                attempt,
+                                max_attempts,
+                                seconds,
+                            } => format!(
+                                "{} {number}/{total} ({attempt}/{max_attempts}) {} {seconds} {}…",
+                                l.text("Retrying file", "Повтор файла"),
+                                l.text("in", "через"),
+                                l.text("sec", "сек")
+                            ),
                         };
                         progress(out, message);
                     })

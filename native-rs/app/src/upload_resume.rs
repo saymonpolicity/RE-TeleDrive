@@ -217,13 +217,36 @@ impl Documents for OwnedDocuments<'_> {
             .await
     }
 }
+pub(super) const MAX_AUTO_WAIT_SECS: u64 = 300;
+pub(super) const MAX_FLOOD_RETRIES: usize = 8;
+pub(super) const MAX_TRANSIENT_RETRIES: usize = 5;
+pub(super) const TRANSIENT_BACKOFF_SECS: [u64; MAX_TRANSIENT_RETRIES] = [2, 4, 8, 15, 30];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryPause {
+    FloodWait {
+        seconds: u64,
+    },
+    Transient {
+        attempt: usize,
+        max_attempts: usize,
+        seconds: u64,
+    },
+}
+
+enum DeliverFailure {
+    FloodWait(u64),
+    TransientNotSent(E),
+    Fatal(E),
+}
+
 /// A remaining subsecond cooldown must never become permission to retry now.
-fn wait_seconds(d: std::time::Duration) -> u64 {
+pub(super) fn wait_seconds(d: std::time::Duration) -> u64 {
     d.as_secs()
         .saturating_add(u64::from(d.subsec_nanos() != 0))
         .max(1)
 }
-fn known_wait(e: &E) -> Option<LocalFolderImportError> {
+pub(super) fn known_wait(e: &E) -> Option<LocalFolderImportError> {
     if let Some(LocalFolderImportError::Wait { seconds }) =
         e.downcast_ref::<LocalFolderImportError>()
     {
@@ -234,6 +257,10 @@ fn known_wait(e: &E) -> Option<LocalFolderImportError> {
         .map(|d| LocalFolderImportError::Wait {
             seconds: wait_seconds(d),
         })
+}
+pub(super) fn is_transient_error(e: &E) -> bool {
+    e.downcast_ref::<re_teledrive_telegram::Error>()
+        .is_some_and(re_teledrive_telegram::Error::is_transient_upload_error)
 }
 fn transport_detail(error: &re_teledrive_telegram::Error, reason: LocalFolderImportError) -> E {
     match error.upload_diagnostic() {
@@ -418,6 +445,7 @@ impl ContextState {
         Ok(trusted.is_some()
             || (sink.count == size && <[u8; 32]>::from(sink.state.finalize()) == digest))
     }
+    #[cfg(test)]
     pub(super) async fn deliver(
         &mut self,
         t: &Telegram,
@@ -433,6 +461,62 @@ impl ContextState {
         self.deliver_with(&OwnedDocuments { t, c }, row, path, part, digest)
             .await
     }
+    pub(super) async fn deliver_resilient(
+        &mut self,
+        t: &Telegram,
+        c: &StorageChannel,
+        row: &cat::TeleFile,
+        path: &Path,
+        part: native_folder::Part,
+        digest: [u8; 32],
+        on_pause: impl AsyncFnMut(RetryPause),
+    ) -> Result<Option<i32>, E> {
+        if c.id != self.channel {
+            return Err(LocalFolderImportError::RemoteUnverified.into());
+        }
+        self.deliver_with_retry(&OwnedDocuments { t, c }, row, path, part, digest, on_pause)
+            .await
+    }
+    async fn deliver_with_retry(
+        &mut self,
+        net: &impl Documents,
+        row: &cat::TeleFile,
+        path: &Path,
+        part: native_folder::Part,
+        digest: [u8; 32],
+        mut on_pause: impl AsyncFnMut(RetryPause),
+    ) -> Result<Option<i32>, E> {
+        let mut flood_attempts = 0usize;
+        let mut transient_attempts = 0usize;
+        loop {
+            match self.deliver_once(net, row, path, part, digest).await {
+                Ok(id) => return Ok(id),
+                Err(DeliverFailure::FloodWait(seconds)) => {
+                    if seconds <= MAX_AUTO_WAIT_SECS && flood_attempts < MAX_FLOOD_RETRIES {
+                        flood_attempts += 1;
+                        on_pause(RetryPause::FloodWait { seconds }).await;
+                        continue;
+                    }
+                    return Err(LocalFolderImportError::Wait { seconds }.into());
+                }
+                Err(DeliverFailure::TransientNotSent(err)) => {
+                    if transient_attempts < MAX_TRANSIENT_RETRIES {
+                        let seconds = TRANSIENT_BACKOFF_SECS[transient_attempts];
+                        transient_attempts += 1;
+                        on_pause(RetryPause::Transient {
+                            attempt: transient_attempts,
+                            max_attempts: MAX_TRANSIENT_RETRIES,
+                            seconds,
+                        })
+                        .await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(DeliverFailure::Fatal(err)) => return Err(err),
+            }
+        }
+    }
     async fn deliver_with(
         &mut self,
         net: &impl Documents,
@@ -441,6 +525,23 @@ impl ContextState {
         part: native_folder::Part,
         digest: [u8; 32],
     ) -> Result<Option<i32>, E> {
+        self.deliver_once(net, row, path, part, digest)
+            .await
+            .map_err(|failure| match failure {
+                DeliverFailure::FloodWait(seconds) => {
+                    LocalFolderImportError::Wait { seconds }.into()
+                }
+                DeliverFailure::TransientNotSent(err) | DeliverFailure::Fatal(err) => err,
+            })
+    }
+    async fn deliver_once(
+        &mut self,
+        net: &impl Documents,
+        row: &cat::TeleFile,
+        path: &Path,
+        part: native_folder::Part,
+        digest: [u8; 32],
+    ) -> Result<Option<i32>, DeliverFailure> {
         let full = row.full_path();
         let key = UploadKey::new(
             self.account,
@@ -448,7 +549,8 @@ impl ContextState {
             &full,
             row.number("size"),
             digest,
-        )?;
+        )
+        .map_err(DeliverFailure::Fatal)?;
         let receipt = self.journal.lookup(&key);
         if self.journal.has_other_receipt(&key) || receipt.is_some_and(|r| r.pending.is_some()) {
             return Ok(None);
@@ -456,7 +558,8 @@ impl ContextState {
         let (tag_name, caption) = part.wire_labels(row);
         let document = tag_name;
         let full_key = native_folder::portable_path_key(&full);
-        let wire_key = caption_key(&caption, row.name()).ok_or("unverifiable native caption")?;
+        let wire_key = caption_key(&caption, row.name())
+            .ok_or_else(|| DeliverFailure::Fatal("unverifiable native caption".into()))?;
         if wire_key != full_key
             && self.orphans.get(&wire_key).is_some_and(|rows| {
                 rows.iter()
@@ -498,8 +601,11 @@ impl ContextState {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    if let Some(w) = known_wait(&e) {
-                        return Err(w.into());
+                    if let Some(LocalFolderImportError::Wait { seconds }) = known_wait(&e) {
+                        return Err(DeliverFailure::FloodWait(seconds));
+                    }
+                    if is_transient_error(&e) {
+                        return Err(DeliverFailure::TransientNotSent(e));
                     }
                     return Ok(None);
                 }
@@ -518,10 +624,10 @@ impl ContextState {
             // message was sent; a crash before ack fails conservatively on next run.
             self.journal
                 .begin(&key, 0, 1, part.size)
-                .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+                .map_err(|_| DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into()))?;
             self.journal
                 .ack(&key, proof.message_id, proof.document_id)
-                .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+                .map_err(|_| DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into()))?;
             self.recovered += 1;
             return Ok(Some(proof.message_id));
         }
@@ -547,8 +653,11 @@ impl ContextState {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    if let Some(w) = known_wait(&e) {
-                        return Err(w.into());
+                    if let Some(LocalFolderImportError::Wait { seconds }) = known_wait(&e) {
+                        return Err(DeliverFailure::FloodWait(seconds));
+                    }
+                    if is_transient_error(&e) {
+                        return Err(DeliverFailure::TransientNotSent(e));
                     }
                     return Ok(None);
                 }
@@ -566,13 +675,13 @@ impl ContextState {
         }
         let mut f = tokio::fs::File::open(path)
             .await
-            .map_err(|_| LocalFolderImportError::SourceUnavailable)?;
+            .map_err(|_| DeliverFailure::Fatal(LocalFolderImportError::SourceUnavailable.into()))?;
         f.seek(std::io::SeekFrom::Start(part.offset))
             .await
-            .map_err(|_| LocalFolderImportError::SourceUnavailable)?;
+            .map_err(|_| DeliverFailure::Fatal(LocalFolderImportError::SourceUnavailable.into()))?;
         self.journal
             .begin(&key, part.index, part.count, part.size)
-            .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+            .map_err(|_| DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into()))?;
         match net
             .send(
                 f.take(part.size),
@@ -585,34 +694,37 @@ impl ContextState {
         {
             Ok(r) => {
                 if r.size != part.size || r.message_id <= 0 || r.document_id == 0 {
-                    return Err(LocalFolderImportError::RemoteUnverified.into());
+                    return Err(DeliverFailure::Fatal(
+                        LocalFolderImportError::RemoteUnverified.into(),
+                    ));
                 }
                 self.journal
                     .ack(&key, r.message_id, r.document_id)
-                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+                    .map_err(|_| {
+                        DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into())
+                    })?;
                 Ok(Some(r.message_id))
             }
             Err(UploadAttemptError::NotSent(error)) => {
-                self.journal
-                    .not_sent(&key)
-                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
-                Err(transport_detail(
-                    &error,
-                    LocalFolderImportError::TransferNotSent,
-                ))
+                self.journal.not_sent(&key).map_err(|_| {
+                    DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into())
+                })?;
+                let transient = error.is_transient_upload_error();
+                let wrapped = transport_detail(&error, LocalFolderImportError::TransferNotSent);
+                if transient {
+                    Err(DeliverFailure::TransientNotSent(wrapped))
+                } else {
+                    Err(DeliverFailure::Fatal(wrapped))
+                }
             }
             Err(UploadAttemptError::FloodWait(d)) => {
-                self.journal
-                    .not_sent(&key)
-                    .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
-                Err(LocalFolderImportError::Wait {
-                    seconds: wait_seconds(d),
-                }
-                .into())
+                self.journal.not_sent(&key).map_err(|_| {
+                    DeliverFailure::Fatal(LocalFolderImportError::ReceiptUnavailable.into())
+                })?;
+                Err(DeliverFailure::FloodWait(wait_seconds(d)))
             }
-            Err(UploadAttemptError::Uncertain(error)) => Err(transport_detail(
-                &error,
-                LocalFolderImportError::RemoteUnverified,
+            Err(UploadAttemptError::Uncertain(error)) => Err(DeliverFailure::Fatal(
+                transport_detail(&error, LocalFolderImportError::RemoteUnverified),
             )),
         }
     }
@@ -641,29 +753,95 @@ impl App {
         plan: &mut native_folder::Plan,
         scope: Option<&ContextState>,
     ) -> Result<(), E> {
-        for candidate in std::mem::take(&mut plan.checks) {
+        self.verify_duplicate_candidates_with_progress(plan, scope, &mut |_| {})
+            .await
+    }
+    pub(super) async fn verify_duplicate_candidates_with_progress(
+        &self,
+        plan: &mut native_folder::Plan,
+        scope: Option<&ContextState>,
+        progress: &mut (impl FnMut(native_folder::FolderProgress) + Send),
+    ) -> Result<(), E> {
+        const COOLDOWN_MARGIN: std::time::Duration = std::time::Duration::from_millis(300);
+        let checks = std::mem::take(&mut plan.checks);
+        let total = checks.len();
+        for (index, candidate) in checks.into_iter().enumerate() {
+            let number = index + 1;
             let row = candidate.row.clone();
-            let actual = async {
-                let local = candidate.local_hash().await?;
-                if self.live_requested {
-                    let state = scope.ok_or("missing remote context")?;
-                    return state
-                        .compare(
-                            self.telegram.as_ref().ok_or("not connected")?,
-                            self.channel.as_ref().ok_or("no channel")?,
-                            &row,
-                            local,
-                        )
-                        .await;
+            let actual = if self.live_requested {
+                match candidate.local_hash().await {
+                    Ok(local) => {
+                        let mut flood_attempts = 0usize;
+                        let mut transient_attempts = 0usize;
+                        loop {
+                            let res = async {
+                                let state = scope.ok_or("missing remote context")?;
+                                state
+                                    .compare(
+                                        self.telegram.as_ref().ok_or("not connected")?,
+                                        self.channel.as_ref().ok_or("no channel")?,
+                                        &row,
+                                        local,
+                                    )
+                                    .await
+                            }
+                            .await;
+                            match res {
+                                Err(e) => {
+                                    if let Some(LocalFolderImportError::Wait { seconds }) =
+                                        known_wait(&e)
+                                        && seconds <= MAX_AUTO_WAIT_SECS
+                                        && flood_attempts < MAX_FLOOD_RETRIES
+                                    {
+                                        flood_attempts += 1;
+                                        progress(native_folder::FolderProgress::WaitToResume {
+                                            number,
+                                            total,
+                                            seconds,
+                                        });
+                                        tokio::time::sleep(
+                                            std::time::Duration::from_secs(seconds)
+                                                + COOLDOWN_MARGIN,
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    if is_transient_error(&e)
+                                        && transient_attempts < MAX_TRANSIENT_RETRIES
+                                    {
+                                        let seconds = TRANSIENT_BACKOFF_SECS[transient_attempts];
+                                        transient_attempts += 1;
+                                        progress(native_folder::FolderProgress::Retrying {
+                                            number,
+                                            total,
+                                            attempt: transient_attempts,
+                                            max_attempts: MAX_TRANSIENT_RETRIES,
+                                            seconds,
+                                        });
+                                        tokio::time::sleep(std::time::Duration::from_secs(seconds))
+                                            .await;
+                                        continue;
+                                    }
+                                    break Err(e);
+                                }
+                                ok => break ok,
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
-                let mut sink = HashSink::default();
-                self.native_copy(&row, &mut sink, None).await?;
-                if sink.count != row.number("size") {
-                    return Err("incomplete local file".into());
+            } else {
+                async {
+                    let local = candidate.local_hash().await?;
+                    let mut sink = HashSink::default();
+                    self.native_copy(&row, &mut sink, None).await?;
+                    if sink.count != row.number("size") {
+                        return Err("incomplete local file".into());
+                    }
+                    Ok(local == <[u8; 32]>::from(sink.state.finalize()))
                 }
-                Ok(local == <[u8; 32]>::from(sink.state.finalize()))
-            }
-            .await;
+                .await
+            };
             match actual {
                 Ok(true) => plan.report.duplicates += 1,
                 Ok(false) => plan.report.conflicts += 1,

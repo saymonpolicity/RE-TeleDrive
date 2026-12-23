@@ -21,6 +21,8 @@ struct FakeDocument {
 enum Attempt {
     Accept,
     Flood,
+    LongFlood,
+    TransientIo,
     LostReply,
     NotSent,
 }
@@ -145,8 +147,16 @@ impl Documents for FakeNetwork {
                 "synthetic unsent",
             )));
         }
+        if matches!(outcome, Attempt::TransientIo) {
+            return Err(UploadAttemptError::NotSent(TelegramError::Io(
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "synthetic reset"),
+            )));
+        }
         if matches!(outcome, Attempt::Flood) {
             return Err(UploadAttemptError::FloodWait(Duration::from_secs(7)));
+        }
+        if matches!(outcome, Attempt::LongFlood) {
+            return Err(UploadAttemptError::FloodWait(Duration::from_secs(301)));
         }
         let id = log.documents.keys().copied().max().unwrap_or(100) + 1;
         let doc = FakeDocument {

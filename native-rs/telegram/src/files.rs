@@ -133,6 +133,42 @@ impl Error {
             _ => None,
         }
     }
+    /// Whether this error is a transient transport/server condition that is safe
+    /// to retry when the caller knows the remote state was not modified (or for
+    /// read-only checks). Never true for auth, permissions, 4xx, 420 or invalid data.
+    pub fn is_transient_upload_error(&self) -> bool {
+        fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+            use std::io::ErrorKind::*;
+            matches!(
+                kind,
+                TimedOut
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | UnexpectedEof
+                    | Interrupted
+                    | WouldBlock
+            )
+        }
+        fn is_transient_invocation(e: &grammers_client::InvocationError) -> bool {
+            use grammers_client::InvocationError as Invoke;
+            match e {
+                Invoke::Dropped | Invoke::Transport(_) => true,
+                Invoke::Io(io) => is_transient_io_kind(io.kind()),
+                Invoke::Rpc(r) => r.code >= 500 || r.name == "FILE_PART_MISSING",
+                Invoke::Deserialize(_) | Invoke::Authentication(_) | Invoke::InvalidDc => false,
+            }
+        }
+        match self {
+            Error::Io(e) => e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<grammers_client::InvocationError>())
+                .map_or_else(|| is_transient_io_kind(e.kind()), is_transient_invocation),
+            Error::Protocol(inv) => is_transient_invocation(inv),
+            Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::Transient(_))) => true,
+            _ => false,
+        }
+    }
 }
 impl UploadAttemptError {
     fn before_send(e: Error) -> Self {
@@ -320,14 +356,15 @@ pub fn validate_range(size: u64, range: Option<Range<u64>>) -> Result<Range<u64>
     Ok(r)
 }
 impl Telegram {
-    fn transfer_ready(&self) -> std::result::Result<(), PartError> {
+    pub fn remaining_cooldown(&self) -> Option<Duration> {
         let guard = self
             .transfer_cooldown
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(remaining) =
-            guard.and_then(|x| x.checked_duration_since(std::time::Instant::now()))
-        {
+        guard.and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+    }
+    fn transfer_ready(&self) -> std::result::Result<(), PartError> {
+        if let Some(remaining) = self.remaining_cooldown() {
             return Err(PartError::RetryAfter(remaining));
         }
         Ok(())
@@ -1138,6 +1175,31 @@ mod tests {
             value,
             caused_by: None,
         })
+    }
+    #[test]
+    fn transient_upload_error_classifies_only_retriable_transport_failures() {
+        use grammers_client::InvocationError as Invoke;
+        assert!(
+            Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .is_transient_upload_error()
+        );
+        assert!(
+            Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                .is_transient_upload_error()
+        );
+        assert!(Error::Protocol(Invoke::Dropped).is_transient_upload_error());
+        assert!(Error::Protocol(rpc(500, "INTERNAL", None)).is_transient_upload_error());
+        assert!(Error::Protocol(rpc(400, "FILE_PART_MISSING", None)).is_transient_upload_error());
+
+        assert!(!Error::Protocol(rpc(403, "CHANNEL_PRIVATE", None)).is_transient_upload_error());
+        assert!(
+            !Error::Protocol(rpc(403, "CHAT_WRITE_FORBIDDEN", None)).is_transient_upload_error()
+        );
+        assert!(
+            !Error::Protocol(rpc(401, "AUTH_KEY_UNREGISTERED", None)).is_transient_upload_error()
+        );
+        assert!(!Error::Protocol(rpc(420, "FLOOD_WAIT", Some(12))).is_transient_upload_error());
+        assert!(!Error::Invalid("staged file changed").is_transient_upload_error());
     }
     #[test]
     fn preserves_telegram_wait_and_does_not_retry_auth() {

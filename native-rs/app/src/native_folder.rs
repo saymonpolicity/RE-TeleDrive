@@ -789,6 +789,18 @@ pub enum FolderProgress {
         seconds: u64,
         files: usize,
     },
+    WaitToResume {
+        number: usize,
+        total: usize,
+        seconds: u64,
+    },
+    Retrying {
+        number: usize,
+        total: usize,
+        attempt: usize,
+        max_attempts: usize,
+        seconds: u64,
+    },
 }
 
 impl CheckpointDelivery {

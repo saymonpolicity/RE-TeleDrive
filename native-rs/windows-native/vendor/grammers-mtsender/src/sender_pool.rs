@@ -206,6 +206,10 @@ impl SenderPoolRunner {
                     return ControlFlow::Continue(());
                 };
 
+                self.connections.retain(|connection| {
+                    !connection.rpc_tx.is_closed() && !connection.abort_handle.is_finished()
+                });
+
                 let connection = match self
                     .connections
                     .iter()

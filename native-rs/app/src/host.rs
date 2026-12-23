@@ -84,6 +84,9 @@ struct NativeWriteBinding {
 }
 const NATIVE_WRITE_OFFER_TTL: Duration = Duration::from_secs(120);
 const NATIVE_WRITE_VERIFY_LIMIT: Duration = Duration::from_secs(25);
+const NATIVE_UPLOAD_VERIFY_LIMIT: Duration = Duration::from_secs(120);
+const UPLOAD_PACING: Duration = Duration::from_millis(350);
+const COOLDOWN_MARGIN: Duration = Duration::from_millis(300);
 fn folder(files: &[cat::TeleFile], req: &Value) -> Result<String, E> {
     if req["folderId"].is_null() {
         return Ok("/".into());
@@ -464,7 +467,15 @@ impl App {
         t: &Telegram,
         binding: NativeWriteBinding,
     ) -> Result<(StorageChannel, Vec<cat::IndexMessage>), NativeWriteIssue> {
-        tokio::time::timeout(NATIVE_WRITE_VERIFY_LIMIT, async {
+        Self::verify_native_bound_catalog_within(t, binding, NATIVE_WRITE_VERIFY_LIMIT).await
+    }
+
+    async fn verify_native_bound_catalog_within(
+        t: &Telegram,
+        binding: NativeWriteBinding,
+        limit: Duration,
+    ) -> Result<(StorageChannel, Vec<cat::IndexMessage>), NativeWriteIssue> {
+        tokio::time::timeout(limit, async {
             let account = t
                 .account_identity()
                 .await
@@ -1184,7 +1195,7 @@ impl App {
         &mut self,
         tree: LocalFolderTree,
         folder_id: Option<&str>,
-        progress: impl FnMut(native_folder::FolderProgress) + Send,
+        mut progress: impl FnMut(native_folder::FolderProgress) + Send,
     ) -> Result<LocalFolderImportReport, E> {
         if !self.can_native_upload() || !self.native_write_allows("create_folder") {
             return Err("remote folder upload unavailable".into());
@@ -1196,14 +1207,15 @@ impl App {
         let channel = self.channel.as_ref().ok_or("no channel")?.id.to_string();
         let mut plan = native_folder::resume_plan(&self.files, folder_id, tree, now(), &channel)?;
         let mut scope = upload_resume::ContextState::open(self).await?;
-        self.verify_duplicate_candidates(&mut plan, Some(&scope))
+        self.verify_duplicate_candidates_with_progress(&mut plan, Some(&scope), &mut progress)
             .await?;
-        self.recheck_upload_catalog().await?;
+        self.recheck_upload_catalog_with_progress(&mut progress, 0, plan.report.files)
+            .await?;
         if plan.is_empty() {
             return Ok(plan.report);
         }
         let (batch, mut report) = plan.stage_remote(&self.profile).await?;
-        let result = self.publish_upload(batch, &mut scope, progress).await?;
+        let result = self.publish_upload(batch, &mut scope, &mut progress).await?;
         report.files = result.files;
         report.folders = result.folders;
         report.bytes = result.bytes;
@@ -1213,9 +1225,93 @@ impl App {
         Ok(report)
     }
     async fn recheck_upload_catalog(&mut self) -> Result<(), E> {
+        self.recheck_upload_catalog_with_progress(|_| {}, 0, 0).await
+    }
+    async fn recheck_upload_catalog_with_progress(
+        &mut self,
+        mut progress: impl FnMut(native_folder::FolderProgress),
+        number: usize,
+        total: usize,
+    ) -> Result<(), E> {
         let initial = self.snapshot.clone();
         let files = self.files.clone();
-        self.reload(true).await?;
+        if self.writable
+            && let Some(binding) = self.native_write_binding
+        {
+            if self.auth != "ready"
+                || !self
+                    .channel
+                    .as_ref()
+                    .is_some_and(|c| c.id == binding.channel_id)
+            {
+                self.revoke_native_write_access();
+                self.loaded = false;
+                return Err(NativeWriteIssue::StaleOffer.into());
+            }
+            let t = self.telegram.as_ref().ok_or("not connected")?.clone();
+            let mut flood_attempts = 0usize;
+            let mut transient_attempts = 0usize;
+            let (c, snap) = loop {
+                match Self::verify_native_bound_catalog_within(
+                    &t,
+                    binding,
+                    NATIVE_UPLOAD_VERIFY_LIMIT,
+                )
+                .await
+                {
+                    Ok(data) => break data,
+                    Err(
+                        issue @ (NativeWriteIssue::CatalogReadFailed
+                        | NativeWriteIssue::VerificationUnavailable),
+                    ) => {
+                        if let Some(wait) = t.remaining_cooldown() {
+                            let seconds = upload_resume::wait_seconds(wait);
+                            if seconds <= upload_resume::MAX_AUTO_WAIT_SECS
+                                && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
+                            {
+                                flood_attempts += 1;
+                                progress(native_folder::FolderProgress::WaitToResume {
+                                    number,
+                                    total,
+                                    seconds,
+                                });
+                                tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN)
+                                    .await;
+                                continue;
+                            }
+                            return Err(LocalFolderImportError::Wait { seconds }.into());
+                        }
+                        if transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES {
+                            let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
+                            transient_attempts += 1;
+                            progress(native_folder::FolderProgress::Retrying {
+                                number,
+                                total,
+                                attempt: transient_attempts,
+                                max_attempts: upload_resume::MAX_TRANSIENT_RETRIES,
+                                seconds,
+                            });
+                            tokio::time::sleep(Duration::from_secs(seconds)).await;
+                            continue;
+                        }
+                        return Err(issue.into());
+                    }
+                    Err(issue) => {
+                        self.revoke_native_write_access();
+                        self.loaded = false;
+                        return Err(issue.into());
+                    }
+                }
+            };
+            self.files = snap
+                .iter()
+                .flat_map(|r| r.chunk.files.iter().cloned())
+                .collect();
+            self.snapshot = snap;
+            self.channel = Some(c);
+        } else {
+            self.reload(true).await?;
+        }
         if !self.can_native_upload()
             || !cat::same_snapshot(&self.snapshot, &initial)
             || self.files != files
@@ -1223,6 +1319,70 @@ impl App {
             return Err("catalog or access changed, refresh before retrying".into());
         }
         Ok(())
+    }
+    async fn check_upload_capacity_resilient(
+        &self,
+        batch: &native_folder::UploadBatch,
+        scope: &upload_resume::ContextState,
+        mut progress: impl FnMut(native_folder::FolderProgress),
+        number: usize,
+        total: usize,
+    ) -> Result<(), E> {
+        let t = self.telegram.as_ref().ok_or("not connected")?.clone();
+        let mut flood_attempts = 0usize;
+        let mut transient_attempts = 0usize;
+        loop {
+            match self.check_upload_capacity(batch, scope).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if e.downcast_ref::<LocalFolderImportError>().is_some() {
+                        return Err(e);
+                    }
+                    let wait = t
+                        .remaining_cooldown()
+                        .map(upload_resume::wait_seconds)
+                        .or_else(|| match upload_resume::known_wait(&e) {
+                            Some(LocalFolderImportError::Wait { seconds }) => Some(seconds),
+                            _ => None,
+                        });
+                    if let Some(seconds) = wait {
+                        if seconds <= upload_resume::MAX_AUTO_WAIT_SECS
+                            && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
+                        {
+                            flood_attempts += 1;
+                            progress(native_folder::FolderProgress::WaitToResume {
+                                number,
+                                total,
+                                seconds,
+                            });
+                            tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN)
+                                .await;
+                            continue;
+                        }
+                        return Err(LocalFolderImportError::Wait { seconds }.into());
+                    }
+                    let transient = upload_resume::is_transient_error(&e)
+                        || matches!(
+                            e.downcast_ref::<cat::CommitError>(),
+                            Some(cat::CommitError::Transport(_))
+                        );
+                    if transient && transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES {
+                        let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
+                        transient_attempts += 1;
+                        progress(native_folder::FolderProgress::Retrying {
+                            number,
+                            total,
+                            attempt: transient_attempts,
+                            max_attempts: upload_resume::MAX_TRANSIENT_RETRIES,
+                            seconds,
+                        });
+                        tokio::time::sleep(Duration::from_secs(seconds)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
     async fn check_upload_capacity(
         &self,
@@ -1271,21 +1431,31 @@ impl App {
         let id = self.channel.as_ref().ok_or("no channel")?.id;
         batch.prepare(id)?;
         let total = batch.file_count();
-        self.check_upload_capacity(&batch, scope).await?;
+        self.check_upload_capacity_resilient(&batch, scope, &mut progress, 0, total)
+            .await?;
         let mut completed = LocalFolderImportReport::default();
         let mut attempted = 0usize;
         let mut completed_attempts = 0usize;
         for checkpoint in batch.checkpoints()? {
+            let current_at = attempted.saturating_add(1).min(total);
             let result: Result<LocalFolderImportReport, E> = async {
-                self.recheck_upload_catalog().await?;
-                self.check_upload_capacity(&checkpoint, scope).await?;
+                self.recheck_upload_catalog_with_progress(&mut progress, current_at, total)
+                    .await?;
+                self.check_upload_capacity_resilient(
+                    &checkpoint,
+                    scope,
+                    &mut progress,
+                    current_at,
+                    total,
+                )
+                .await?;
                 let c = self
                     .channel
                     .as_ref()
                     .filter(|c| c.id == id && c.is_creator() && c.is_private_broadcast())
                     .ok_or("invalid upload binding")?;
                 let t = self.telegram.as_ref().ok_or("not connected")?;
-                if t.account_identity().await?.id != scope.account() {
+                if fetch_account_id(t, current_at, total, &mut progress).await? != scope.account() {
                     return Err(LocalFolderImportError::RemoteUnverified.into());
                 }
                 let before = scope.recovered();
@@ -1297,13 +1467,52 @@ impl App {
                             if part.index == 0 {
                                 attempted += 1;
                             }
+                            let current_file = attempted;
                             progress(native_folder::FolderProgress::File {
-                                number: attempted,
+                                number: current_file,
                                 total,
                                 part: part.index + 1,
                                 parts: part.count,
                             });
-                            scope.deliver(t, c, row, path, part, digest).await
+                            let before_part_recovered = scope.recovered();
+                            let sent = scope
+                                .deliver_resilient(t, c, row, path, part, digest, async |pause| {
+                                    let event = match pause {
+                                        upload_resume::RetryPause::FloodWait { seconds } => {
+                                            native_folder::FolderProgress::WaitToResume {
+                                                number: current_file,
+                                                total,
+                                                seconds,
+                                            }
+                                        }
+                                        upload_resume::RetryPause::Transient {
+                                            attempt,
+                                            max_attempts,
+                                            seconds,
+                                        } => native_folder::FolderProgress::Retrying {
+                                            number: current_file,
+                                            total,
+                                            attempt,
+                                            max_attempts,
+                                            seconds,
+                                        },
+                                    };
+                                    progress(event);
+                                    let wait = match pause {
+                                        upload_resume::RetryPause::FloodWait { seconds } => {
+                                            Duration::from_secs(seconds) + COOLDOWN_MARGIN
+                                        }
+                                        upload_resume::RetryPause::Transient {
+                                            seconds, ..
+                                        } => Duration::from_secs(seconds),
+                                    };
+                                    tokio::time::sleep(wait).await;
+                                })
+                                .await?;
+                            if sent.is_some() && scope.recovered() == before_part_recovered {
+                                tokio::time::sleep(UPLOAD_PACING).await;
+                            }
+                            Ok(sent)
                         },
                     )
                     .await;
@@ -1318,35 +1527,114 @@ impl App {
                     recovered: scope.recovered() - before,
                     ..Default::default()
                 };
-                let (added, stop) = delivery
-                    .finish(
-                        async |seconds, files| {
-                            progress(native_folder::FolderProgress::WaitToIndex { seconds, files });
-                            tokio::time::sleep(Duration::from_secs(seconds)).await;
-                        },
-                        async |rows| {
-                            // Revalidate complete base + original scope after transfer (and
-                            // after any cooldown), then use the normal checked COW publish.
-                            if stopped_send {
-                                self.recheck_upload_catalog().await?;
-                            }
-                            let t = self.telegram.as_ref().ok_or("not connected")?;
-                            let c = crate::commit::owned_native_channel(t, id).await?;
-                            if t.account_identity().await?.id != scope.account() {
-                                return Err(LocalFolderImportError::RemoteUnverified.into());
-                            }
-                            let mut next = self.files.clone();
-                            next.extend_from_slice(rows);
-                            self.loaded = false; // only an attempted index write makes our head unknown
-                            self.snapshot =
-                                crate::commit::save(t, &c, &self.snapshot, &next).await?;
-                            self.files = next;
-                            self.loaded = true;
-                            scope.committed(rows);
-                            Ok(())
-                        },
-                    )
-                    .await;
+                let (added, stop) = {
+                    let progress_slot = std::sync::Mutex::new(&mut progress);
+                    let emit = |event: native_folder::FolderProgress| {
+                        progress_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())(event);
+                    };
+                    delivery
+                        .finish(
+                            async |seconds, files| {
+                                emit(native_folder::FolderProgress::WaitToIndex { seconds, files });
+                                tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN)
+                                    .await;
+                            },
+                            async |rows| {
+                                // Revalidate complete base + original scope after transfer (and
+                                // after any cooldown), then use the normal checked COW publish.
+                                if stopped_send {
+                                    self.recheck_upload_catalog_with_progress(
+                                        emit,
+                                        stopped_at.min(total),
+                                        total,
+                                    )
+                                    .await?;
+                                }
+                                let t = self.telegram.as_ref().ok_or("not connected")?.clone();
+                                let c =
+                                    fetch_owned_channel(&t, id, stopped_at.min(total), total, emit)
+                                        .await?;
+                                if fetch_account_id(&t, stopped_at.min(total), total, emit).await?
+                                    != scope.account()
+                                {
+                                    return Err(LocalFolderImportError::RemoteUnverified.into());
+                                }
+                                let mut next = self.files.clone();
+                                next.extend_from_slice(rows);
+                                let file_rows = rows.iter().filter(|r| !r.is_dir()).count();
+                                let mut flood_attempts = 0usize;
+                                let mut transient_attempts = 0usize;
+                                let saved_snapshot = loop {
+                                    self.loaded = false; // only an attempted index write makes our head unknown
+                                    match crate::commit::save(&t, &c, &self.snapshot, &next).await {
+                                        Ok(snapshot) => break snapshot,
+                                        Err(err) => {
+                                            let pre_anchor_transport = matches!(
+                                                err.downcast_ref::<cat::CommitError>(),
+                                                Some(cat::CommitError::Transport(_))
+                                            );
+                                            if !pre_anchor_transport {
+                                                return Err(err);
+                                            }
+                                            // Pre-anchor transport failure: base snapshot is untouched.
+                                            self.loaded = true;
+                                            if let Some(wait) = t.remaining_cooldown() {
+                                                let seconds = upload_resume::wait_seconds(wait);
+                                                if seconds <= upload_resume::MAX_AUTO_WAIT_SECS
+                                                    && flood_attempts
+                                                        < upload_resume::MAX_FLOOD_RETRIES
+                                                {
+                                                    flood_attempts += 1;
+                                                    emit(
+                                                        native_folder::FolderProgress::WaitToIndex {
+                                                            seconds,
+                                                            files: file_rows,
+                                                        },
+                                                    );
+                                                    tokio::time::sleep(
+                                                        Duration::from_secs(seconds)
+                                                            + COOLDOWN_MARGIN,
+                                                    )
+                                                    .await;
+                                                    continue;
+                                                }
+                                                return Err(
+                                                    LocalFolderImportError::Wait { seconds }.into()
+                                                );
+                                            }
+                                            if transient_attempts
+                                                < upload_resume::MAX_TRANSIENT_RETRIES
+                                            {
+                                                let seconds = upload_resume::TRANSIENT_BACKOFF_SECS
+                                                    [transient_attempts];
+                                                transient_attempts += 1;
+                                                emit(native_folder::FolderProgress::Retrying {
+                                                    number: stopped_at.min(total),
+                                                    total,
+                                                    attempt: transient_attempts,
+                                                    max_attempts:
+                                                        upload_resume::MAX_TRANSIENT_RETRIES,
+                                                    seconds,
+                                                });
+                                                tokio::time::sleep(Duration::from_secs(seconds))
+                                                    .await;
+                                                continue;
+                                            }
+                                            return Err(err);
+                                        }
+                                    }
+                                };
+                                self.snapshot = saved_snapshot;
+                                self.files = next;
+                                self.loaded = true;
+                                scope.committed(rows);
+                                Ok(())
+                            },
+                        )
+                        .await
+                };
                 for row in added {
                     if row.is_dir() {
                         counts.folders += 1;
@@ -1488,6 +1776,105 @@ impl App {
         }
         self.files = next;
         Ok(())
+    }
+}
+async fn fetch_account_id(
+    t: &Telegram,
+    number: usize,
+    total: usize,
+    mut progress: impl FnMut(native_folder::FolderProgress),
+) -> Result<i64, E> {
+    let mut flood_attempts = 0usize;
+    let mut transient_attempts = 0usize;
+    loop {
+        match t.account_identity().await {
+            Ok(identity) => return Ok(identity.id),
+            Err(err) => {
+                let wait = err
+                    .retry_after()
+                    .or_else(|| t.remaining_cooldown())
+                    .map(upload_resume::wait_seconds);
+                if let Some(seconds) = wait {
+                    if seconds <= upload_resume::MAX_AUTO_WAIT_SECS
+                        && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
+                    {
+                        flood_attempts += 1;
+                        progress(native_folder::FolderProgress::WaitToResume {
+                            number,
+                            total,
+                            seconds,
+                        });
+                        tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN).await;
+                        continue;
+                    }
+                    return Err(LocalFolderImportError::Wait { seconds }.into());
+                }
+                if err.is_transient_upload_error()
+                    && transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES
+                {
+                    let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
+                    transient_attempts += 1;
+                    progress(native_folder::FolderProgress::Retrying {
+                        number,
+                        total,
+                        attempt: transient_attempts,
+                        max_attempts: upload_resume::MAX_TRANSIENT_RETRIES,
+                        seconds,
+                    });
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    continue;
+                }
+                return Err(err.into());
+            }
+        }
+    }
+}
+async fn fetch_owned_channel(
+    t: &Telegram,
+    id: i64,
+    number: usize,
+    total: usize,
+    mut progress: impl FnMut(native_folder::FolderProgress),
+) -> Result<StorageChannel, E> {
+    let mut flood_attempts = 0usize;
+    let mut transient_attempts = 0usize;
+    loop {
+        match crate::commit::owned_native_channel(t, id).await {
+            Ok(channel) => return Ok(channel),
+            Err(NativeWriteIssue::VerificationUnavailable) => {
+                if let Some(wait) = t.remaining_cooldown() {
+                    let seconds = upload_resume::wait_seconds(wait);
+                    if seconds <= upload_resume::MAX_AUTO_WAIT_SECS
+                        && flood_attempts < upload_resume::MAX_FLOOD_RETRIES
+                    {
+                        flood_attempts += 1;
+                        progress(native_folder::FolderProgress::WaitToResume {
+                            number,
+                            total,
+                            seconds,
+                        });
+                        tokio::time::sleep(Duration::from_secs(seconds) + COOLDOWN_MARGIN).await;
+                        continue;
+                    }
+                    return Err(LocalFolderImportError::Wait { seconds }.into());
+                }
+                if transient_attempts < upload_resume::MAX_TRANSIENT_RETRIES {
+                    let seconds = upload_resume::TRANSIENT_BACKOFF_SECS[transient_attempts];
+                    transient_attempts += 1;
+                    progress(native_folder::FolderProgress::Retrying {
+                        number,
+                        total,
+                        attempt: transient_attempts,
+                        max_attempts: upload_resume::MAX_TRANSIENT_RETRIES,
+                        seconds,
+                    });
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    continue;
+                }
+                return Err(NativeWriteIssue::VerificationUnavailable.into());
+            }
+            Err(issue) => return Err(issue.into()),
+        }
     }
 }
 async fn api(

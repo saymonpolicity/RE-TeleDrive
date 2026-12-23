@@ -1631,6 +1631,11 @@ impl App {
         let id = self.channel.as_ref().ok_or("no channel")?.id;
         batch.prepare(id)?;
         let total = batch.file_count();
+        if total > 0 {
+            progress(native_folder::FolderProgress::Queue {
+                items: batch.file_manifest(),
+            });
+        }
         crate::diag::info("upload", |b| {
             use std::fmt::Write as _;
             let _ = write!(b, "event=publish_start total={total}");
@@ -1689,6 +1694,7 @@ impl App {
                             });
                             let before_part_recovered = scope.recovered();
                             let part_started = std::time::Instant::now();
+                            let mut part_failed = false;
                             let sent = match scope
                                 .deliver_resilient(t, c, row, path, part, digest, async |pause| {
                                     match pause {
@@ -1755,6 +1761,7 @@ impl App {
                                                 "event=file_uncertain_skipped file={current_file} total={total} diag={code}"
                                             );
                                         });
+                                        part_failed = true;
                                         None
                                     }
                                 }
@@ -1767,15 +1774,20 @@ impl App {
                                             "event=file_failed_skipped file={current_file} total={total} diag={code}"
                                         );
                                     });
+                                    part_failed = true;
                                     None
                                 }
                             };
-                            let outcome = if sent.is_none() {
-                                "skipped"
+                            let (outcome, file_outcome) = if sent.is_none() {
+                                if part_failed {
+                                    ("failed", native_folder::FolderFileOutcome::Failed)
+                                } else {
+                                    ("skipped", native_folder::FolderFileOutcome::Skipped)
+                                }
                             } else if scope.recovered() != before_part_recovered {
-                                "recovered"
+                                ("recovered", native_folder::FolderFileOutcome::Recovered)
                             } else {
-                                "sent"
+                                ("sent", native_folder::FolderFileOutcome::Sent)
                             };
                             crate::diag::info("upload", |b| {
                                 use std::fmt::Write as _;
@@ -1788,6 +1800,13 @@ impl App {
                                     part_started.elapsed().as_millis()
                                 );
                             });
+                            if sent.is_none() || part.index + 1 == part.count {
+                                progress(native_folder::FolderProgress::FileDone {
+                                    number: current_file,
+                                    total,
+                                    outcome: file_outcome,
+                                });
+                            }
                             if outcome == "sent" {
                                 tokio::time::sleep(UPLOAD_PACING).await;
                             }

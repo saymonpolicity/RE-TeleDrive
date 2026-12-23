@@ -2292,6 +2292,7 @@ fn format_folder_progress(
             "{} {checked}/{total}…",
             l.text("Checking existing files", "Проверяем существующие файлы")
         ),
+        FolderProgress::Queue { .. } | FolderProgress::FileDone { .. } => String::new(),
         FolderProgress::File {
             number,
             total,
@@ -2690,7 +2691,10 @@ async fn io_action(
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
                 session
                     .upload_folder_events(tree, folder.as_deref(), |event| {
-                        progress(out, format_folder_progress(l, event));
+                        let msg = format_folder_progress(l, event);
+                        if !msg.is_empty() {
+                            progress(out, msg);
+                        }
                     })
                     .await
             } else {

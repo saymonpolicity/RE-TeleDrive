@@ -523,3 +523,146 @@ fn diagnostics_keep_the_stage_but_never_the_private_source_or_remote_text() {
     assert!(!msg.contains("private"));
     assert!(msg.contains("not sent"));
 }
+
+#[tokio::test]
+async fn resilient_delivery_waits_out_flood_and_retries_transient_not_sent_to_complete_all_130_files()
+{
+    let (tmp, profile, _unused) = fixture(b"unused");
+    let sources = tmp.path().join("sources");
+    fs::create_dir(&sources).unwrap();
+    for i in 0..FILES {
+        fs::write(sources.join(i.to_string()), selected_bytes(i)).unwrap();
+    }
+    let channel = CHANNEL.to_string();
+    let mut attempts = vec![Attempt::Accept; 10];
+    attempts.push(Attempt::Flood);
+    attempts.push(Attempt::Accept);
+    attempts.push(Attempt::TransientIo);
+    attempts.push(Attempt::Accept);
+    attempts.extend(std::iter::repeat_n(Attempt::Accept, 60));
+    attempts.push(Attempt::Flood);
+    attempts.push(Attempt::TransientIo);
+    attempts.push(Attempt::Accept);
+    let net = FakeNetwork::with_attempts(&attempts);
+    let mut indexes = IndexFixture::empty();
+    let mut snapshot = cat::current_write_snapshot(&indexes.rows).unwrap();
+    let mut state = open(&profile, HashMap::new(), false);
+    let plan = native_folder::resume_plan(&[], None, select_all(&sources), 1, &channel).unwrap();
+    let (mut batch, _) = plan.stage_remote(&profile).await.unwrap();
+    batch.prepare(CHANNEL).unwrap();
+    let mut pauses = Vec::new();
+    for checkpoint in batch.checkpoints().unwrap() {
+        let (added, skipped) = checkpoint
+            .send_checked(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+                state
+                    .deliver_with_retry(&net, r, p, part, d, async |pause| {
+                        pauses.push(pause);
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(skipped, 0);
+        if !added.is_empty() {
+            publish(&mut indexes, &mut snapshot, &mut state, added).await;
+        }
+    }
+    assert_eq!(
+        pauses,
+        vec![
+            RetryPause::FloodWait { seconds: 7 },
+            RetryPause::Transient {
+                attempt: 1,
+                max_attempts: MAX_TRANSIENT_RETRIES,
+                seconds: TRANSIENT_BACKOFF_SECS[0],
+            },
+            RetryPause::FloodWait { seconds: 7 },
+            RetryPause::Transient {
+                attempt: 1,
+                max_attempts: MAX_TRANSIENT_RETRIES,
+                seconds: TRANSIENT_BACKOFF_SECS[0],
+            },
+        ]
+    );
+    let log = net.log.lock().unwrap();
+    assert_eq!(log.documents.len(), FILES);
+    assert_eq!(log.send.len(), FILES + 4);
+    assert_eq!(
+        flatten(&snapshot).iter().filter(|r| !r.is_dir()).count(),
+        FILES
+    );
+}
+
+#[tokio::test]
+async fn resilient_delivery_never_retries_uncertain_permanent_not_sent_or_long_flood() {
+    // Uncertain send (lost reply) must never be retried and must keep pending intent.
+    {
+        let (_tmp, profile, source) = fixture(b"lost");
+        let row = row("lost.bin", 4);
+        let hash = digest(b"lost");
+        let p = part(0, 1, 0, 4);
+        let net = FakeNetwork::with_attempts(&[Attempt::LostReply]);
+        let mut state = open(&profile, HashMap::new(), false);
+        let mut pauses = Vec::new();
+        let err = state
+            .deliver_with_retry(&net, &row, &source, p, hash, async |pause| {
+                pauses.push(pause);
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<LocalFolderImportError>(),
+            Some(&LocalFolderImportError::RemoteUnverified)
+        );
+        assert!(pauses.is_empty());
+        assert_eq!(net.log.lock().unwrap().send.len(), 1);
+        let key = UploadKey::new(ACCOUNT, CHANNEL, &row.full_path(), 4, hash).unwrap();
+        assert!(state.journal.lookup(&key).unwrap().pending.is_some());
+    }
+
+    // Permanent (non-transient) NotSent error must stop after 1 attempt with zero pauses.
+    {
+        let (_tmp, profile, source) = fixture(b"perm");
+        let row = row("perm.bin", 4);
+        let hash = digest(b"perm");
+        let p = part(0, 1, 0, 4);
+        let net = FakeNetwork::with_attempts(&[Attempt::NotSent]);
+        let mut state = open(&profile, HashMap::new(), false);
+        let mut pauses = Vec::new();
+        let err = state
+            .deliver_with_retry(&net, &row, &source, p, hash, async |pause| {
+                pauses.push(pause);
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<LocalFolderImportError>(),
+            Some(&LocalFolderImportError::TransferNotSent)
+        );
+        assert!(pauses.is_empty());
+        assert_eq!(net.log.lock().unwrap().send.len(), 1);
+    }
+
+    // FloodWait above MAX_AUTO_WAIT_SECS must stop immediately without waiting.
+    {
+        let (_tmp, profile, source) = fixture(b"wait");
+        let row = row("wait.bin", 4);
+        let hash = digest(b"wait");
+        let p = part(0, 1, 0, 4);
+        let net = FakeNetwork::with_attempts(&[Attempt::LongFlood]);
+        let mut state = open(&profile, HashMap::new(), false);
+        let mut pauses = Vec::new();
+        let err = state
+            .deliver_with_retry(&net, &row, &source, p, hash, async |pause| {
+                pauses.push(pause);
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<LocalFolderImportError>(),
+            Some(&LocalFolderImportError::Wait { seconds: 301 })
+        );
+        assert!(pauses.is_empty());
+        assert_eq!(net.log.lock().unwrap().send.len(), 1);
+    }
+}

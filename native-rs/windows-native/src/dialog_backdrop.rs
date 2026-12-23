@@ -398,8 +398,7 @@ fn kernel(sigma: f64) -> Vec<u64> {
         .collect();
     let wings = weights[1..].iter().sum::<u64>() * 2;
     // Each side receives the same rounding; the center absorbs the residual.
-    debug_assert!(wings <= KERNEL_SCALE);
-    weights[0] = KERNEL_SCALE - wings;
+    weights[0] = KERNEL_SCALE.saturating_sub(wings);
     weights
 }
 

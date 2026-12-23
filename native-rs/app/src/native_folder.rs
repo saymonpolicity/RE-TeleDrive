@@ -778,16 +778,52 @@ pub(crate) struct CheckpointDelivery {
     pub visited: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderFileOutcome {
+    Sent,
+    Recovered,
+    Skipped,
+    Failed,
+}
+
 pub enum FolderProgress {
+    Preparing,
+    Checking {
+        checked: usize,
+        total: usize,
+    },
+    Queue {
+        items: Vec<(String, u64)>,
+    },
     File {
         number: usize,
         total: usize,
         part: u64,
         parts: u64,
     },
+    FileDone {
+        number: usize,
+        total: usize,
+        outcome: FolderFileOutcome,
+    },
+    SavingCatalog {
+        files: usize,
+    },
     WaitToIndex {
         seconds: u64,
         files: usize,
+    },
+    WaitToResume {
+        number: usize,
+        total: usize,
+        seconds: u64,
+    },
+    Retrying {
+        number: usize,
+        total: usize,
+        attempt: usize,
+        max_attempts: usize,
+        seconds: u64,
     },
 }
 
@@ -836,6 +872,14 @@ impl CheckpointDelivery {
 impl UploadBatch {
     pub(crate) fn file_count(&self) -> usize {
         self.payloads.len()
+    }
+    /// Display basenames and byte sizes for queued non-directory entries.
+    pub(crate) fn file_manifest(&self) -> Vec<(String, u64)> {
+        self.records
+            .iter()
+            .filter(|r| !r.is_dir())
+            .map(|r| (r.name().to_owned(), r.number("size")))
+            .collect()
     }
     pub(crate) fn prepare(&mut self, channel: i64) -> Result<(), E> {
         // Check the entire ticket count before constructing per-part placeholder arrays.

@@ -486,13 +486,21 @@ impl Telegram {
         Ok(DriveCreateOutcome::Created(new))
     }
     pub async fn publish_text(&self, c: &StorageChannel, text: &str) -> Result<i32> {
-        Ok(self.client.send_message(c.peer, text).await?.id())
+        let msg = self.client.send_message(c.peer, text).await.map_err(|e| {
+            self.record_wait(&e);
+            e
+        })?;
+        Ok(msg.id())
     }
     pub async fn edit_text(&self, c: &StorageChannel, id: i32, text: &str) -> Result<()> {
         Ok(self.client.edit_message(c.peer, id, text).await?)
     }
     pub async fn pin(&self, c: &StorageChannel, id: i32) -> Result<()> {
-        Ok(self.client.pin_message(c.peer, id).await?)
+        self.client.pin_message(c.peer, id).await.map_err(|e| {
+            self.record_wait(&e);
+            e
+        })?;
+        Ok(())
     }
     pub async fn pinned(&self, c: &StorageChannel) -> Result<Option<StorageMessage>> {
         Ok(self
@@ -538,16 +546,24 @@ impl Telegram {
             .offset_id(before.unwrap_or_default())
             .limit(limit);
         let mut out = Vec::new();
-        while let Some(m) = it.next().await? {
+        while let Some(m) = it.next().await.map_err(|e| {
+            self.record_wait(&e);
+            e
+        })? {
             out.push(StorageMessage::wrap(m))
         }
         Ok(out)
     }
     pub async fn message(&self, c: &StorageChannel, id: i32) -> Result<Option<StorageMessage>> {
-        Ok(self
+        let messages = self
             .client
             .get_messages_by_id(c.peer, &[id])
-            .await?
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                e
+            })?;
+        Ok(messages
             .into_iter()
             .flatten()
             .next()

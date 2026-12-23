@@ -27,6 +27,29 @@ impl RemoteFile {
         }
     }
 }
+/// Maximum number of documents verified in a single batched `get_messages_by_id` call.
+pub const VERIFY_BATCH_LIMIT: usize = 100;
+
+/// Metadata expectations for one document in [`Telegram::verify_owned_documents_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentVerifyRequest<'a> {
+    pub message_id: i32,
+    pub expected_name: Option<&'a str>,
+    pub expected_size: u64,
+    pub expected_caption: Option<&'a str>,
+}
+
+fn collect_unique_positive_ids(items: &[DocumentVerifyRequest<'_>]) -> Vec<i32> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        if item.message_id > 0 && seen.insert(item.message_id) {
+            ids.push(item.message_id);
+        }
+    }
+    ids
+}
+
 /// Authoritative identity of an acknowledged Telegram document. A receipt
 /// from a send response is not a substitute for rechecking a live document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +82,21 @@ fn known_wait(e: &grammers_client::InvocationError) -> Option<Duration> {
         _ => None,
     }
 }
+fn is_upload_part_rejection(e: &grammers_client::InvocationError) -> bool {
+    matches!(
+        e,
+        grammers_client::InvocationError::Rpc(r)
+            if r.code == 400
+                && matches!(
+                    r.name.as_str(),
+                    "FILE_PART_MISSING"
+                        | "FILE_PARTS_INVALID"
+                        | "FILE_ID_INVALID"
+                        | "PHOTO_SAVE_FILE_INVALID"
+                )
+    )
+}
+
 impl Error {
     /// Fixed, non-sensitive diagnostics for user-visible transfer failures.
     /// Never forward remote error text, filename, account or session data.
@@ -115,6 +153,12 @@ impl Error {
                 | "protected or mismatched document or caption"
                 | "unverified storage document",
             ) => Some("DOCUMENT_RESPONSE_MISMATCH"),
+            Error::Invalid("document media required") => Some("DOCUMENT_NOT_MEDIA"),
+            Error::Invalid("protected message flags rejected") => Some("DOCUMENT_RAW_FLAG"),
+            Error::Invalid("protected or missing document") => Some("DOCUMENT_MEDIA_FLAG"),
+            Error::Invalid("document size mismatch") => Some("DOCUMENT_SIZE_MISMATCH"),
+            Error::Invalid("document filename mismatch") => Some("DOCUMENT_NAME_MISMATCH"),
+            Error::Invalid("document caption mismatch") => Some("DOCUMENT_CAPTION_MISMATCH"),
             _ => None,
         }
     }
@@ -133,6 +177,51 @@ impl Error {
             _ => None,
         }
     }
+    /// Whether this error is a transient transport/server condition that is safe
+    /// to retry when the caller knows the remote state was not modified (or for
+    /// read-only checks). Never true for auth, permissions, 4xx, 420 or invalid data.
+    pub fn is_transient_upload_error(&self) -> bool {
+        fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+            use std::io::ErrorKind::*;
+            matches!(
+                kind,
+                TimedOut
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | UnexpectedEof
+                    | Interrupted
+                    | WouldBlock
+            )
+        }
+        fn is_transient_invocation(e: &grammers_client::InvocationError) -> bool {
+            use grammers_client::InvocationError as Invoke;
+            match e {
+                Invoke::Dropped | Invoke::Transport(_) => true,
+                Invoke::Io(io) => is_transient_io_kind(io.kind()),
+                Invoke::Rpc(r) => {
+                    r.code >= 500
+                        || matches!(
+                            r.name.as_str(),
+                            "FILE_PART_MISSING"
+                                | "FILE_PARTS_INVALID"
+                                | "FILE_ID_INVALID"
+                                | "PHOTO_SAVE_FILE_INVALID"
+                        )
+                }
+                Invoke::Deserialize(_) | Invoke::Authentication(_) | Invoke::InvalidDc => false,
+            }
+        }
+        match self {
+            Error::Io(e) => e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<grammers_client::InvocationError>())
+                .map_or_else(|| is_transient_io_kind(e.kind()), is_transient_invocation),
+            Error::Protocol(inv) => is_transient_invocation(inv),
+            Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::Transient(_))) => true,
+            _ => false,
+        }
+    }
 }
 impl UploadAttemptError {
     fn before_send(e: Error) -> Self {
@@ -146,6 +235,8 @@ impl UploadAttemptError {
     fn after_send(e: grammers_client::InvocationError) -> Self {
         if let Some(d) = known_wait(&e) {
             Self::FloodWait(d)
+        } else if is_upload_part_rejection(&e) {
+            Self::NotSent(Error::Protocol(e))
         } else {
             Self::Uncertain(Error::Protocol(e))
         }
@@ -218,47 +309,161 @@ fn comparison_raw(raw: &tl::types::Message) -> bool {
         && !raw.paid_suggested_post_ton
         && !raw.video_processing_pending
 }
-fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, size: u64) -> bool {
-    if raw.ttl_seconds.is_some() || raw.nopremium || raw.spoiler {
+const TELEGRAM_MAX_WIRE_NAME_BYTES: usize = 60;
+const MAX_WIRE_EXT_BYTES: usize = 11;
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Returns a deterministic, Telegram-safe filename (≤60 UTF-8 bytes) for
+/// `DocumentAttributeFilename`. Short names are borrowed unchanged; long names
+/// are normalized to pure ASCII with an FNV-1a hash suffix while keeping a
+/// valid trailing extension so Telegram will not rewrite or truncate them.
+pub fn telegram_wire_filename(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && (1..=MAX_WIRE_EXT_BYTES).contains(&e.len())
+                && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (name, None),
+    };
+    let hash = fnv1a_32(name.as_bytes());
+    let suffix = match ext {
+        Some(e) => format!("_{hash:08x}.{e}"),
+        None => format!("_{hash:08x}"),
+    };
+    let max_prefix = TELEGRAM_MAX_WIRE_NAME_BYTES.saturating_sub(suffix.len());
+    let mut prefix = String::with_capacity(max_prefix);
+    let mut pending_sep = false;
+    for b in stem.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if pending_sep && !prefix.is_empty() {
+                if prefix.len() >= max_prefix {
+                    break;
+                }
+                prefix.push('_');
+            }
+            if prefix.len() >= max_prefix {
+                break;
+            }
+            prefix.push(char::from(b));
+            pending_sep = false;
+        } else if !prefix.is_empty() {
+            pending_sep = true;
+        }
+    }
+    let trimmed = prefix.trim_end_matches('_');
+    let base = if trimmed.is_empty() { "file" } else { trimmed };
+    std::borrow::Cow::Owned(format!("{base}{suffix}"))
+}
+
+/// Returns `true` when `actual` matches `wanted`, allowing both our
+/// deterministic ≤60-byte wire filename and Telegram's server-side truncation
+/// of previously uploaded long filenames while requiring exact equality for
+/// normal names.
+pub fn document_name_matches(wanted: &str, actual: &str) -> bool {
+    if actual.is_empty() || actual.contains(['/', '\\', '\0']) {
         return false;
     }
+    if actual == wanted {
+        return true;
+    }
+    if wanted.len() > TELEGRAM_MAX_WIRE_NAME_BYTES {
+        if actual == telegram_wire_filename(wanted).as_ref() {
+            return true;
+        }
+        if actual.len() < wanted.len() && actual.chars().count() >= 16 {
+            if wanted.starts_with(actual) {
+                return true;
+            }
+            if let (Some((w_stem, w_ext)), Some((a_stem, a_ext))) =
+                (wanted.rsplit_once('.'), actual.rsplit_once('.'))
+                && a_ext.eq_ignore_ascii_case(w_ext)
+            {
+                let trimmed = a_stem.trim_end_matches(['_', '-', '.', ' ']);
+                if trimmed.chars().count() >= 12 && w_stem.starts_with(trimmed) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+fn comparison_doc_checked(
+    raw: &tl::types::MessageMediaDocument,
+    name: Option<&str>,
+    size: u64,
+) -> Result<()> {
+    if raw.ttl_seconds.is_some() || raw.nopremium || raw.spoiler {
+        return Err(Error::Invalid("protected or missing document"));
+    }
     let Some(tl::enums::Document::Document(doc)) = raw.document.as_ref() else {
-        return false;
+        return Err(Error::Invalid("protected or missing document"));
     };
     if doc.id == 0 || u64::try_from(doc.size).ok() != Some(size) {
-        return false;
+        return Err(Error::Invalid("document size mismatch"));
     }
     let mut names = doc.attributes.iter().filter_map(|a| match a {
         tl::enums::DocumentAttribute::Filename(f) => Some(f.file_name.as_str()),
         _ => None,
     });
     let Some(actual) = names.next() else {
-        return false;
+        return Err(Error::Invalid("document filename mismatch"));
     };
-    !actual.is_empty()
-        && !actual.contains(['/', '\\', '\0'])
-        && names.next().is_none()
-        && name.is_none_or(|wanted| wanted == actual)
+    if actual.is_empty()
+        || actual.contains(['/', '\\', '\0'])
+        || names.next().is_some()
+        || !name.is_none_or(|wanted| document_name_matches(wanted, actual))
+    {
+        return Err(Error::Invalid("document filename mismatch"));
+    }
+    Ok(())
+}
+#[cfg(test)]
+fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, size: u64) -> bool {
+    comparison_doc_checked(raw, name, size).is_ok()
 }
 // A candidate for recovery is bound to the exact caption bytes, not merely
 // the immutable document. An edit/move can change its logical source path
 // without changing the underlying document or message IDs.
+fn comparison_message_checked(
+    raw: &tl::types::Message,
+    name: Option<&str>,
+    size: u64,
+    caption: Option<&str>,
+) -> Result<Document> {
+    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
+        return Err(Error::Invalid("document media required"));
+    };
+    if !comparison_raw(raw) {
+        return Err(Error::Invalid("protected message flags rejected"));
+    }
+    comparison_doc_checked(doc, name, size)?;
+    if !caption.is_none_or(|expected| expected == raw.message) {
+        return Err(Error::Invalid("document caption mismatch"));
+    }
+    Ok(Document::from_raw_media(doc.clone()))
+}
+#[cfg(test)]
 fn comparison_message(
     raw: &tl::types::Message,
     name: Option<&str>,
     size: u64,
     caption: Option<&str>,
 ) -> Option<Document> {
-    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
-        return None;
-    };
-    if !comparison_raw(raw)
-        || !comparison_doc(doc, name, size)
-        || !caption.is_none_or(|expected| expected == raw.message)
-    {
-        return None;
-    }
-    Some(Document::from_raw_media(doc.clone()))
+    comparison_message_checked(raw, name, size, caption).ok()
 }
 fn comparison_identity(
     c: &StorageChannel,
@@ -288,9 +493,7 @@ fn comparison_identity(
     let tl::enums::Message::Message(raw) = &m.raw else {
         return Err(Error::Invalid("ordinary document required"));
     };
-    let d = comparison_message(raw, name, size, caption).ok_or(Error::Invalid(
-        "protected or mismatched document or caption",
-    ))?;
+    let d = comparison_message_checked(raw, name, size, caption)?;
     let receipt = OrdinaryDocumentId {
         message_id: id,
         document_id: d.id(),
@@ -320,14 +523,15 @@ pub fn validate_range(size: u64, range: Option<Range<u64>>) -> Result<Range<u64>
     Ok(r)
 }
 impl Telegram {
-    fn transfer_ready(&self) -> std::result::Result<(), PartError> {
+    pub fn remaining_cooldown(&self) -> Option<Duration> {
         let guard = self
             .transfer_cooldown
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(remaining) =
-            guard.and_then(|x| x.checked_duration_since(std::time::Instant::now()))
-        {
+        guard.and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+    }
+    fn transfer_ready(&self) -> std::result::Result<(), PartError> {
+        if let Some(remaining) = self.remaining_cooldown() {
             return Err(PartError::RetryAfter(remaining));
         }
         Ok(())
@@ -423,9 +627,10 @@ impl Telegram {
         self.start_transfer()
             .map_err(UploadAttemptError::before_send)?;
         let mut exact = source.take(size as u64);
+        let wire_name = telegram_wire_filename(name).into_owned();
         let upload = self
             .download_client
-            .upload_stream(&mut exact, size, name.to_owned())
+            .upload_stream(&mut exact, size, wire_name)
             .await
             .map_err(|e| {
                 if let Some(rpc) = e
@@ -562,6 +767,62 @@ impl Telegram {
             expected_caption: Some(caption),
         };
         Ok(self.comparison_fetch(c, w).await?.1)
+    }
+    /// Read-only batched verification of up to [`VERIFY_BATCH_LIMIT`] owned documents.
+    ///
+    /// Performs a single account-binding check and a single `get_messages_by_id` RPC
+    /// for the entire batch, preserving per-document verification errors.
+    pub async fn verify_owned_documents_batch(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        items: &[DocumentVerifyRequest<'_>],
+    ) -> Result<Vec<Result<OrdinaryDocumentId>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > VERIFY_BATCH_LIMIT {
+            return Err(Error::Invalid("verify batch exceeds limit"));
+        }
+        self.comparison_account(c, account_id).await?;
+        let ids = collect_unique_positive_ids(items);
+        if ids.is_empty() {
+            return Ok(items
+                .iter()
+                .map(|_| Err(Error::Invalid("unverified storage document")))
+                .collect());
+        }
+        let rows = self
+            .download_client
+            .get_messages_by_id(c.peer, &ids)
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                Error::Protocol(e)
+            })?;
+        let by_id: std::collections::HashMap<i32, &Message> = rows
+            .iter()
+            .flatten()
+            .map(|msg| (msg.id(), msg))
+            .collect();
+        Ok(items
+            .iter()
+            .map(|item| {
+                let Some(msg) = by_id.get(&item.message_id) else {
+                    return Err(Error::Invalid("document not found"));
+                };
+                comparison_identity(
+                    c,
+                    msg,
+                    item.message_id,
+                    item.expected_name,
+                    item.expected_size,
+                    true,
+                    item.expected_caption,
+                )
+                .map(|(_, receipt)| receipt)
+            })
+            .collect())
     }
     /// Read an ordinary document for an authorized duplicate comparison.
     /// Callers supply current account-bound manifest data, compare all bytes,
@@ -1139,6 +1400,189 @@ mod tests {
             caused_by: None,
         })
     }
+    #[test]
+    fn after_send_treats_explicit_upload_part_rejections_as_retriable_not_sent() {
+        for name in ["FILE_PART_MISSING", "FILE_PARTS_INVALID"] {
+            match UploadAttemptError::after_send(rpc(400, name, None)) {
+                UploadAttemptError::NotSent(err) => assert!(err.is_transient_upload_error()),
+                other => panic!("expected NotSent for {name}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(420, "FLOOD_WAIT", Some(12))),
+            UploadAttemptError::FloodWait(d) if d == Duration::from_secs(12)
+        ));
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(500, "INTERNAL", None)),
+            UploadAttemptError::Uncertain(_)
+        ));
+    }
+
+    #[test]
+    fn collect_unique_positive_ids_deduplicates_and_filters_non_positive() {
+        let req = |message_id| DocumentVerifyRequest {
+            message_id,
+            expected_name: None,
+            expected_size: 1,
+            expected_caption: None,
+        };
+        let ids = collect_unique_positive_ids(&[req(10), req(0), req(-3), req(20), req(10), req(5)]);
+        assert_eq!(ids, vec![10, 20, 5]);
+    }
+
+    #[test]
+    fn transient_upload_error_classifies_only_retriable_transport_failures() {
+        use grammers_client::InvocationError as Invoke;
+        assert!(
+            Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .is_transient_upload_error()
+        );
+        assert!(
+            Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                .is_transient_upload_error()
+        );
+        assert!(Error::Protocol(Invoke::Dropped).is_transient_upload_error());
+        assert!(Error::Protocol(rpc(500, "INTERNAL", None)).is_transient_upload_error());
+        assert!(Error::Protocol(rpc(400, "FILE_PART_MISSING", None)).is_transient_upload_error());
+
+        assert!(!Error::Protocol(rpc(403, "CHANNEL_PRIVATE", None)).is_transient_upload_error());
+        assert!(
+            !Error::Protocol(rpc(403, "CHAT_WRITE_FORBIDDEN", None)).is_transient_upload_error()
+        );
+        assert!(
+            !Error::Protocol(rpc(401, "AUTH_KEY_UNREGISTERED", None)).is_transient_upload_error()
+        );
+        assert!(!Error::Protocol(rpc(420, "FLOOD_WAIT", Some(12))).is_transient_upload_error());
+        assert!(!Error::Invalid("staged file changed").is_transient_upload_error());
+    }
+    #[test]
+    fn telegram_wire_filename_preserves_short_and_normalizes_long_names() {
+        let short = "photo-01.jpeg";
+        assert!(matches!(
+            telegram_wire_filename(short),
+            std::borrow::Cow::Borrowed("photo-01.jpeg")
+        ));
+
+        for (long, expected_ext) in [
+            (
+                "Snapshot.png - 012345 sample_name caption_here extra_text! more words_and-dashes.jpeg",
+                ".jpeg",
+            ),
+            (
+                "Clip-Title-v1.2.3-A-Very-Long-Recording-Name-For-Upload-Test-1080p-H264.mp4",
+                ".mp4",
+            ),
+            (
+                "Archive-With-Many-Separators_and.dots_exceeding_sixty_bytes_limit_final.part001",
+                ".part001",
+            ),
+        ] {
+            assert!(long.len() > TELEGRAM_MAX_WIRE_NAME_BYTES);
+            let wire = telegram_wire_filename(long);
+            assert!(wire.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES);
+            assert!(wire.ends_with(expected_ext));
+            assert!(wire.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'));
+            assert!(document_name_matches(long, &wire));
+            assert_eq!(wire, telegram_wire_filename(long));
+        }
+
+        // Long non-ASCII name falls back to "file_{hash}.{ext}" within 60 bytes.
+        let cyrillic = "ОченьДлинноеИмяФайлаНаКириллицеДляПроверкиОбрезкиИХэшированияТелеграма.png";
+        assert!(cyrillic.len() > TELEGRAM_MAX_WIRE_NAME_BYTES);
+        let cyrillic_wire = telegram_wire_filename(cyrillic);
+        assert!(cyrillic_wire.len() <= TELEGRAM_MAX_WIRE_NAME_BYTES);
+        assert!(cyrillic_wire.starts_with("file_"));
+        assert!(cyrillic_wire.ends_with(".png"));
+        assert!(document_name_matches(cyrillic, &cyrillic_wire));
+
+        // Distinct long names sharing a 70-char prefix produce distinct wire names and don't cross-match.
+        let prefix = "shared_prefix_".repeat(5);
+        let a = format!("{prefix}alpha.jpeg");
+        let b = format!("{prefix}beta.jpeg");
+        let wa = telegram_wire_filename(&a);
+        let wb = telegram_wire_filename(&b);
+        assert_ne!(wa, wb);
+        assert!(document_name_matches(&a, &wa));
+        assert!(!document_name_matches(&a, &wb));
+
+        // comparison_doc accepts a server document carrying the deterministic wire filename.
+        let mut doc = doc_fixture();
+        if let Some(tl::enums::Document::Document(ref mut inner)) = doc.document {
+            inner.attributes = vec![
+                tl::types::DocumentAttributeFilename {
+                    file_name: wa.into_owned(),
+                }
+                .into(),
+            ];
+        }
+        assert!(comparison_doc(&doc, Some(&a), 3));
+        assert!(!comparison_doc(&doc, Some(&b), 3));
+    }
+
+    #[test]
+    fn document_name_matches_accepts_only_long_name_truncation() {
+        let long = "a_very_long_camera_export_filename_with_many_characters_0123456789_abcdef_987654321.jpeg";
+        assert!(long.len() > 60);
+        // Exact match
+        assert!(document_name_matches(long, long));
+        // Plain prefix truncation
+        assert!(document_name_matches(long, &long[..60]));
+        // Extension-preserving truncation with trailing separator trimmed
+        let ext_trunc =
+            "a_very_long_camera_export_filename_with_many_characters_0123_.jpeg";
+        assert!(document_name_matches(long, ext_trunc));
+        // Wrong extension
+        assert!(!document_name_matches(
+            long,
+            "a_very_long_camera_export_filename_with_many_characters_0123.png"
+        ));
+        // Too short prefix
+        assert!(!document_name_matches(long, "a_very_long.jpeg"));
+        // Unrelated long-ish name
+        assert!(!document_name_matches(
+            long,
+            "completely_different_filename_with_enough_chars_012345.jpeg"
+        ));
+        // Short name must match exactly
+        assert!(!document_name_matches("photo.jpeg", "photo.jpg"));
+        assert!(!document_name_matches("short_file_name_1234.jpeg", "short_file_name_123.jpeg"));
+        // Reject path separators
+        assert!(!document_name_matches(long, "sub/a_very_long_camera_export.jpeg"));
+        assert!(!document_name_matches(long, ""));
+    }
+
+    #[test]
+    fn comparison_mismatch_diagnostics_report_granular_codes() {
+        assert_eq!(
+            Error::Invalid("document media required").upload_diagnostic(),
+            Some("DOCUMENT_NOT_MEDIA")
+        );
+        assert_eq!(
+            Error::Invalid("protected message flags rejected").upload_diagnostic(),
+            Some("DOCUMENT_RAW_FLAG")
+        );
+        assert_eq!(
+            Error::Invalid("protected or missing document").upload_diagnostic(),
+            Some("DOCUMENT_MEDIA_FLAG")
+        );
+        assert_eq!(
+            Error::Invalid("document size mismatch").upload_diagnostic(),
+            Some("DOCUMENT_SIZE_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("document filename mismatch").upload_diagnostic(),
+            Some("DOCUMENT_NAME_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("document caption mismatch").upload_diagnostic(),
+            Some("DOCUMENT_CAPTION_MISMATCH")
+        );
+        assert_eq!(
+            Error::Invalid("ordinary document required").upload_diagnostic(),
+            Some("DOCUMENT_RESPONSE_MISMATCH")
+        );
+    }
+
     #[test]
     fn preserves_telegram_wait_and_does_not_retry_auth() {
         assert!(

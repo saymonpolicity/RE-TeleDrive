@@ -402,6 +402,9 @@ struct State {
     awaiting_info: Option<(String, u64)>,
     shown_write_notice: Option<u64>,
     worker_stop_reported: bool,
+    transfer_minimized: bool,
+    transfer_scroll: i32,
+    transfer_generation: u64,
     inactive_backdrop: Option<inactive_backdrop::InactiveBackdrop>,
     privacy_since: Option<Instant>,
     profile: PathBuf,
@@ -503,6 +506,9 @@ impl State {
             awaiting_info: None,
             shown_write_notice: None,
             worker_stop_reported: false,
+            transfer_minimized: false,
+            transfer_scroll: 0,
+            transfer_generation: 0,
             inactive_backdrop: None,
             privacy_since: None,
             profile: PathBuf::new(),
@@ -524,15 +530,21 @@ impl State {
             self.scroll,
         );
         let visual = self.search_edit.visual();
-        layout.with_search_visual(
-            if visual == crate::window_search::SearchVisual::Focused {
-                100
-            } else {
-                0
-            },
-            visual == crate::window_search::SearchVisual::Hovered,
-            !self.edit.is_null() && GetWindowTextLengthW(self.edit) > 0,
-        )
+        layout
+            .with_search_visual(
+                if visual == crate::window_search::SearchVisual::Focused {
+                    100
+                } else {
+                    0
+                },
+                visual == crate::window_search::SearchVisual::Hovered,
+                !self.edit.is_null() && GetWindowTextLengthW(self.edit) > 0,
+            )
+            .with_transfer_panel(
+                self.ctl.snapshot(),
+                self.transfer_minimized,
+                self.transfer_scroll,
+            )
     }
     unsafe fn invalidate(&self, hwnd: HWND) {
         InvalidateRect(hwnd, null(), 0);
@@ -698,9 +710,16 @@ impl State {
         }
         if !self.worker_stop_reported && self.ctl.worker_failed() {
             self.worker_stop_reported = true;
+            re_teledrive::diag::error("window", |b| b.push_str("event=storage_worker_stopped"));
             crate::window_lifecycle::record(crate::window_lifecycle::Event::StorageWorkerStopped);
         }
         if changed {
+            let generation = self.ctl.snapshot().transfers.generation;
+            if generation != self.transfer_generation {
+                self.transfer_generation = generation;
+                self.transfer_minimized = false;
+                self.transfer_scroll = 0;
+            }
             if self.ctl.snapshot().theme != self.theme {
                 self.refresh_colors(h);
             }
@@ -962,6 +981,19 @@ impl State {
                 }
             }
             Hit::Brand => self.dispatch(h, Action::Navigate(Scope::Drive)),
+            Hit::TransferHeader | Hit::TransferToggle => {
+                self.transfer_minimized = !self.transfer_minimized;
+                self.invalidate(h);
+            }
+            Hit::TransferClose => {
+                if self.ctl.snapshot().transfers.active_count() > 0 {
+                    self.transfer_minimized = true;
+                } else {
+                    let _ = self.ctl.dispatch(Action::ClearTransfers);
+                }
+                self.invalidate(h);
+            }
+            Hit::TransferPanel => {}
             Hit::Settings | Hit::AccountAvatar => self.open_settings(h),
             Hit::Search => self.focus_search(false),
             Hit::SearchClear => {
@@ -1355,6 +1387,10 @@ impl State {
         }
         self.inactive_backdrop = None;
         self.privacy_since = shield.then(Instant::now);
+        re_teledrive::diag::info("window", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=privacy_shield shield={shield}");
+        });
         KillTimer(h, PRIVACY_SHIELD_TIMER);
         if shield {
             self.covered_focus = GetFocus();
@@ -1893,6 +1929,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             {
                 data.external_deactivation.set(true);
             }
+            if msg == WM_ACTIVATEAPP {
+                re_teledrive::diag::info("window", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(b, "event=activate_app active={active}");
+                });
+            }
             PostMessageW(h, PRIVACY_SHIELD_SYNC, 0, 0);
             return DefWindowProcW(h, msg, w, l);
         }
@@ -1912,6 +1954,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if let Ok(mut s) = data.state.try_borrow_mut()
                     && s.policy.is_due(Duration::ZERO, true)
                 {
+                    re_teledrive::diag::info("window", |b| {
+                        b.push_str("event=lock_profile reason=minimized");
+                    });
                     s.lock_profile(h);
                 }
                 data.queue_settings_retirement(h);
@@ -2103,6 +2148,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(h, msg, w, l);
     };
     if msg == WM_TIMER && w == PULSE && a.policy.is_due(a.last_input.elapsed(), IsIconic(h) != 0) {
+        re_teledrive::diag::info("window", |b| {
+            b.push_str("event=lock_profile reason=idle");
+        });
         a.lock_profile(h);
     }
     if a.locked {
@@ -2202,7 +2250,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_PAINT if a.privacy_since.is_some() => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
-            if !dc.is_null() {
+            if !dc.is_null() && IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
                 let mut rc = RECT::default();
                 if GetClientRect(h, &mut rc) != 0 {
                     let l = a.layout(h);
@@ -2324,21 +2372,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 GetClientRect(h, &mut bounds);
                 let client = Rect::from_win(bounds);
                 let output = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) as usize;
-                if !data.settings_back_buffer.borrow_mut().paint(
-                    dc,
-                    client,
-                    output,
-                    sample.is_some() || a.settings_scroll_pending(),
-                    |buffer| {
-                        settings_paint = a.paint_settings_frame(
-                            h,
-                            buffer,
-                            sample,
-                            Some(Rect::from_win(ps.rcPaint)),
-                        );
-                        settings_paint.0
-                    },
-                ) {
+                if !data.settings_back_buffer.try_borrow_mut().is_ok_and(|mut buf| {
+                    buf.paint(
+                        dc,
+                        client,
+                        output,
+                        sample.is_some() || a.settings_scroll_pending(),
+                        |buffer| {
+                            settings_paint = a.paint_settings_frame(
+                                h,
+                                buffer,
+                                sample,
+                                Some(Rect::from_win(ps.rcPaint)),
+                            );
+                            settings_paint.0
+                        },
+                    )
+                }) {
                     // Resource exhaustion must not expose an intermediate
                     // clear/alpha overlay on a visible window.
                     settings_paint = a.paint_settings_frame(h, dc, None, None);
@@ -2448,7 +2498,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 0;
             }
-            data.settings_back_buffer.borrow_mut().clear();
+            if let Ok(mut buf) = data.settings_back_buffer.try_borrow_mut() {
+                buf.clear();
+            }
             let measuring_drive = a.smoke_drive_scroll.measuring();
             if !dc.is_null() {
                 let layout = a.layout(h);
@@ -2734,8 +2786,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let mut p = POINT { x, y };
             if ScreenToClient(h, &mut p) == 0
                 || a.suggestion_pointer(h, p.x, p.y, Instant::now()).0
-                || !a.wheel_owns_point(h, p.x, p.y)
             {
+                return 0;
+            }
+            let delta = (w >> 16) as u16 as i16 as i32;
+            if delta != 0
+                && let Some(panel) = a.layout(h).transfer_panel
+                && !panel.minimized
+                && panel.body.contains(p.x, p.y)
+            {
+                let step = -delta * panel.p(36) / 120;
+                a.transfer_scroll = a
+                    .transfer_scroll
+                    .saturating_add(step)
+                    .clamp(0, panel.max_scroll);
+                a.invalidate(h);
+                return 0;
+            }
+            if !a.wheel_owns_point(h, p.x, p.y) {
                 return 0;
             }
             if let Some(dispatched) = wheel_dispatched
@@ -2746,7 +2814,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 PostMessageW(h, WM_CLOSE, 0, 0);
                 return 0;
             }
-            let delta = (w >> 16) as u16 as i16 as i32;
             if delta != 0 && a.frame_diagnostics.is_some() {
                 let route = a.diagnostic_route();
                 let offset = a.diagnostic_offset();
@@ -3142,6 +3209,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_CLOSE => {
             if !a.closing {
+                re_teledrive::diag::info("window", |b| b.push_str("event=main_close"));
                 crate::window_lifecycle::record(crate::window_lifecycle::Event::MainClose);
                 a.dismiss_suggestions(h);
                 a.welcome_teardown(h);
@@ -3743,6 +3811,7 @@ pub fn run(
             return Err("Could not create the native RE-TeleDrive window.".into());
         }
         crate::window_lifecycle::record(crate::window_lifecycle::Event::WindowCreated);
+        re_teledrive::diag::info("window", |b| b.push_str("event=window_created"));
         if smoke_test {
             use windows_sys::Win32::UI::HiDpi::{
                 AreDpiAwarenessContextsEqual, GetWindowDpiAwarenessContext,
@@ -3854,6 +3923,7 @@ pub fn run(
                 activation.as_ref(),
             ) {
                 frame_clock::Wake::Failed => {
+                    re_teledrive::diag::error("window", |b| b.push_str("event=get_message_failed"));
                     crate::window_lifecycle::record(
                         crate::window_lifecycle::Event::GetMessageFailed,
                     );
@@ -3888,7 +3958,9 @@ pub fn run(
                 frame_clock::Wake::ActivateWindow => {
                     if IsWindow(win) != 0 {
                         let reopen = {
-                            let mut state = data.state.borrow_mut();
+                            let Ok(mut state) = data.state.try_borrow_mut() else {
+                                continue;
+                            };
                             if state.closing {
                                 false
                             } else {
@@ -3950,6 +4022,9 @@ pub fn run(
                 && let Ok(mut state) = data.state.try_borrow_mut()
             {
                 if !state.locked && state.policy.is_due(state.last_input.elapsed(), false) {
+                    re_teledrive::diag::info("window", |b| {
+                        b.push_str("event=lock_profile reason=input_due");
+                    });
                     state.lock_profile(win);
                 }
                 if state.locked && message.hwnd != win {
@@ -4017,7 +4092,9 @@ pub fn run(
                 }
             }
         }
-        let s = data.state.borrow();
+        let Ok(s) = data.state.try_borrow() else {
+            return Ok(());
+        };
         if s.brand_startup_pending || s.welcome_probe_pending || s.login_probe_pending {
             return Err(
                 "The real startup/brand/welcome fixture closed before producing evidence.".into(),

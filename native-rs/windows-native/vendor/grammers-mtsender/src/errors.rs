@@ -243,34 +243,34 @@ impl fmt::Display for InvocationError {
 impl From<ReadError> for InvocationError {
     fn from(error: ReadError) -> Self {
         match error {
-            ReadError::Io(error) => Self::from(error),
-            ReadError::Transport(error) => Self::from(error),
-            ReadError::Deserialize(error) => Self::from(error),
+            ReadError::Io(error) => Self::Io(error),
+            ReadError::Transport(error) => Self::Transport(error),
+            ReadError::Deserialize(error) => Self::Deserialize(error),
         }
     }
 }
 
 impl From<mtp::DeserializeError> for InvocationError {
     fn from(error: mtp::DeserializeError) -> Self {
-        Self::from(ReadError::from(error))
+        Self::Deserialize(error)
     }
 }
 
 impl From<transport::Error> for InvocationError {
     fn from(error: transport::Error) -> Self {
-        Self::from(ReadError::from(error))
+        Self::Transport(error)
     }
 }
 
 impl From<tl::deserialize::Error> for InvocationError {
     fn from(error: tl::deserialize::Error) -> Self {
-        Self::from(ReadError::from(error))
+        Self::Deserialize(error.into())
     }
 }
 
 impl From<io::Error> for InvocationError {
     fn from(error: io::Error) -> Self {
-        Self::from(ReadError::from(error))
+        Self::Io(error)
     }
 }
 
@@ -327,5 +327,39 @@ mod tests {
                 caused_by: None,
             }
         );
+    }
+
+    #[test]
+    fn invocation_error_conversions_do_not_recurse() {
+        assert!(matches!(
+            InvocationError::from(ReadError::Io(io::Error::from(io::ErrorKind::TimedOut))),
+            InvocationError::Io(_)
+        ));
+        assert!(matches!(
+            InvocationError::from(ReadError::Transport(transport::Error::MissingBytes)),
+            InvocationError::Transport(transport::Error::MissingBytes)
+        ));
+        assert!(matches!(
+            InvocationError::from(ReadError::Deserialize(mtp::DeserializeError::BadMessageId {
+                got: 1
+            })),
+            InvocationError::Deserialize(mtp::DeserializeError::BadMessageId { got: 1 })
+        ));
+        assert!(matches!(
+            InvocationError::from(io::Error::from(io::ErrorKind::ConnectionReset)),
+            InvocationError::Io(_)
+        ));
+        assert!(matches!(
+            InvocationError::from(transport::Error::MissingBytes),
+            InvocationError::Transport(transport::Error::MissingBytes)
+        ));
+        assert!(matches!(
+            InvocationError::from(mtp::DeserializeError::BadMessageId { got: 2 }),
+            InvocationError::Deserialize(mtp::DeserializeError::BadMessageId { got: 2 })
+        ));
+        assert!(matches!(
+            InvocationError::from(tl::deserialize::Error::UnexpectedEof),
+            InvocationError::Deserialize(_)
+        ));
     }
 }

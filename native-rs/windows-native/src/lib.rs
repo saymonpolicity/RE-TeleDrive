@@ -2,6 +2,7 @@
 pub mod backup_engine;
 mod backup_runtime;
 pub mod controller;
+pub mod diag_log;
 pub mod file_info_model;
 mod folder_source;
 mod localization;

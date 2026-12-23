@@ -23,6 +23,8 @@ use windows_sys::Win32::{
 mod drive_header;
 #[path = "paint_selection.rs"]
 mod selection;
+#[path = "paint_transfer_panel.rs"]
+mod transfer_panel;
 pub use selection::Bulk;
 
 const HEADER_BRAND: &str = "RE-TeleDrive";
@@ -292,6 +294,10 @@ pub enum Hit {
     Logout,
     Auth,
     AuthQr,
+    TransferPanel,
+    TransferHeader,
+    TransferToggle,
+    TransferClose,
 }
 
 #[derive(Clone, Copy)]
@@ -560,6 +566,7 @@ pub struct Layout {
     new_visible: bool,
     content_top: i32,
     selection: Option<selection::Bar>,
+    pub transfer_panel: Option<transfer_panel::TransferPanelLayout>,
 }
 impl Layout {
     pub fn new(client: Rect, dpi: u32, s: &Snapshot, scroll: i32) -> Self {
@@ -694,7 +701,33 @@ impl Layout {
             new_visible: new_visible(s),
             content_top,
             selection,
+            transfer_panel: None,
         }
+    }
+    pub fn with_transfer_panel(
+        mut self,
+        s: &Snapshot,
+        minimized: bool,
+        scroll: i32,
+    ) -> Self {
+        self.transfer_panel = if s.scope != Scope::Settings {
+            let top_limit = self
+                .list
+                .y
+                .max(self.drive_tools.folder.bottom() + self.p(8))
+                .max(self.header + self.p(8));
+            transfer_panel::TransferPanelLayout::new(
+                self.client,
+                self.dpi,
+                top_limit,
+                &s.transfers,
+                minimized,
+                scroll,
+            )
+        } else {
+            None
+        };
+        self
     }
     /// Expand a scroll invalidation only when changed source pixels feed the
     /// translucent selection bar and the old damage would miss some of it.
@@ -925,6 +958,10 @@ impl Layout {
             Hit::Bread(_) => self.path_band(),
             Hit::SelectionBar => self.selection?.bounds,
             Hit::Bulk(action) => self.selection?.button(action)?,
+            Hit::TransferToggle => self.transfer_panel?.toggle,
+            Hit::TransferClose => self.transfer_panel?.close,
+            Hit::TransferHeader => self.transfer_panel?.header,
+            Hit::TransferPanel => self.transfer_panel?.bounds,
 
             Hit::Cell(i) | Hit::Check(i) if i < self.row_count => self.cell(i),
             Hit::Cell(_) | Hit::Check(_) => return None,
@@ -1138,6 +1175,11 @@ impl Layout {
         None
     }
     pub fn hit(self, x: i32, y: i32, s: &Snapshot) -> Hit {
+        if let Some(panel) = self.transfer_panel
+            && let Some(hit) = panel.hit(x, y)
+        {
+            return hit;
+        }
         if !s.ready {
             if s.can_open_login_network_settings()
                 && self
@@ -3749,6 +3791,11 @@ unsafe fn paint_body(
             if let Some(bar) = l.selection {
                 bar.paint(dc, l, dirty, s, h, &f, p, source);
             }
+            if let Some(panel) = l.transfer_panel
+                && dirty.overlap(panel.bounds).is_some()
+            {
+                panel.paint(dc, &s.transfers, lang, h, &f, p);
+            }
             return true;
         }
         if !crate::motion_surface::fill(dc, dirty, p.background) {
@@ -4264,13 +4311,7 @@ unsafe fn paint_body(
         }
         let foot_width = l.selection.map_or(l.list.w, |bar| bar.bounds.x - l.list.x - l.p(8));
         let foot = Rect::new(l.list.x, l.sheet.bottom() - l.p(31), foot_width, l.p(24));
-        let status = if !detail.is_empty() {
-            detail
-        } else if s.busy {
-            t(lang, "Working…", "Выполняется…")
-        } else {
-            &s.status
-        };
+        let status = footer_status(detail, s.busy, &s.status, lang);
         text(
             dc,
             foot,
@@ -4286,7 +4327,24 @@ unsafe fn paint_body(
         if let Some(bar) = l.selection {
             bar.paint(dc, l, dirty, s, h, &f, p, source);
         }
+        if let Some(panel) = l.transfer_panel
+            && dirty.overlap(panel.bounds).is_some()
+        {
+            panel.paint(dc, &s.transfers, lang, h, &f, p);
+        }
         true
+    }
+}
+
+fn footer_status<'a>(detail: &'a str, busy: bool, status: &'a str, lang: Language) -> &'a str {
+    if !detail.is_empty() {
+        detail
+    } else if !status.trim().is_empty() {
+        status
+    } else if busy {
+        t(lang, "Working…", "Выполняется…")
+    } else {
+        ""
     }
 }
 
@@ -4557,6 +4615,90 @@ mod tests {
                 }
                 assert_eq!(dirty.pixel(view.x, view.y - 1), OLD);
                 assert_eq!(dirty.pixel(view.x, view.bottom()), OLD);
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_drive_viewport_keeps_transfer_panel_above_cards() {
+        use crate::motion_surface::tests::Pixels;
+        use crate::state::{
+            TransferDirection, TransferItem, TransferPanelState, TransferStatus,
+        };
+        let mut s = Snapshot::starting(crate::state::Mode::Offline);
+        s.ready = true;
+        s.catalog_loaded = true;
+        s.busy = false;
+        s.rows = (0..120)
+            .map(|i| Row {
+                id: format!("row-{i}"),
+                name: format!("File {i}.bin"),
+                path: "/".into(),
+                is_dir: i < 4,
+                size: 1024,
+                modified: 0,
+                mime: "application/octet-stream".into(),
+                starred: false,
+                archived: false,
+                trashed: false,
+            })
+            .collect();
+        s.transfers = TransferPanelState {
+            visible: true,
+            generation: 1,
+            items: (0..4)
+                .map(|i| TransferItem {
+                    id: i + 1,
+                    direction: TransferDirection::Upload,
+                    name: format!("upload-{i}.bin"),
+                    size: 2048,
+                    progress_pct: if i == 0 { 55 } else { 0 },
+                    status: if i == 0 {
+                        TransferStatus::Active
+                    } else {
+                        TransferStatus::Pending
+                    },
+                    detail: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let client = Rect::new(0, 0, 1280, 720);
+        for (grid, p) in [
+            (true, Palette::standard(true)),
+            (false, Palette::standard(false)),
+        ] {
+            s.grid = grid;
+            let layout = Layout::new(client, 96, &s, 0).with_transfer_panel(&s, false, 0);
+            let panel = layout.transfer_panel.unwrap();
+            let right = layout.scrollbar().unwrap().track.right();
+            let view = Rect::new(
+                layout.list.x,
+                layout.list.y,
+                right - layout.list.x,
+                layout.list.h,
+            );
+            assert!(only_drive_viewport(layout, view, &s));
+            let overlap = view.overlap(panel.bounds).expect("panel overlaps viewport");
+            let full = Pixels::new(client.w, client.h);
+            let dirty = Pixels::new(client.w, client.h);
+            unsafe {
+                assert!(
+                    render(full.dc, layout, client, &s, Hit::Nothing, p, "", "", false, false)
+                        .drawn
+                );
+                assert!(
+                    render(dirty.dc, layout, view, &s, Hit::Nothing, p, "", "", false, false).drawn
+                );
+            }
+            for x in (overlap.x..overlap.right()).step_by(17).chain([overlap.right() - 1]) {
+                for y in (overlap.y..overlap.bottom()).step_by(13).chain([overlap.bottom() - 1]) {
+                    assert_eq!(
+                        dirty.pixel(x, y),
+                        full.pixel(x, y),
+                        "panel z-order mismatch at grid={grid}: {x},{y}"
+                    );
+                }
             }
         }
     }
@@ -6051,5 +6193,21 @@ mod tests {
     fn file_labels() {
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(date(1709164800000), "2024-02-29");
+    }
+
+    #[test]
+    fn footer_status_preserves_live_progress_while_busy() {
+        assert_eq!(
+            footer_status("Error detail", true, "Uploading file 2/10", Language::English),
+            "Error detail"
+        );
+        assert_eq!(
+            footer_status("", true, "Загрузка файла 4/1642 · часть 1/1", Language::Russian),
+            "Загрузка файла 4/1642 · часть 1/1"
+        );
+        assert_eq!(footer_status("", true, "   ", Language::English), "Working…");
+        assert_eq!(footer_status("", true, "", Language::Russian), "Выполняется…");
+        assert_eq!(footer_status("", false, "Ready", Language::English), "Ready");
+        assert_eq!(footer_status("", false, "", Language::English), "");
     }
 }

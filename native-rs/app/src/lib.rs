@@ -1,6 +1,7 @@
 //! Shared native RE-TeleDrive host for the CLI and in-process mobile shell.
 type E = Box<dyn std::error::Error + Send + Sync>;
 mod commit;
+pub mod diag;
 mod host;
 pub mod mobile;
 #[cfg(feature = "native-thumbnails")]

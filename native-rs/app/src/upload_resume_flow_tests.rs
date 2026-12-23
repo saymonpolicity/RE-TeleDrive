@@ -21,6 +21,8 @@ struct FakeDocument {
 enum Attempt {
     Accept,
     Flood,
+    LongFlood,
+    TransientIo,
     LostReply,
     NotSent,
 }
@@ -30,6 +32,8 @@ struct NetworkLog {
     documents: HashMap<i32, FakeDocument>,
     send: Vec<(String, Vec<u8>)>,
     verify: Vec<i32>,
+    verify_batch_calls: usize,
+    verify_batch_outcomes: VecDeque<Attempt>,
     compare: Vec<i32>,
     outcomes: VecDeque<Attempt>,
     read_wait: bool,
@@ -105,6 +109,38 @@ impl Documents for FakeNetwork {
         Ok(Self::proof(&Self::eligible(&log, account, id, name, size)?))
     }
 
+    async fn verify_batch(
+        &self,
+        account: i64,
+        items: &[re_teledrive_telegram::DocumentVerifyRequest<'_>],
+    ) -> Result<Vec<Result<OrdinaryDocumentId, E>>, E> {
+        let mut log = self.log.lock().unwrap();
+        log.verify_batch_calls += 1;
+        if let Some(Attempt::TransientIo) = log.verify_batch_outcomes.pop_front() {
+            return Err(TelegramError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "synthetic batch reset",
+            ))
+            .into());
+        }
+        if log.read_wait {
+            return Err(LocalFolderImportError::Wait { seconds: 17 }.into());
+        }
+        Ok(items
+            .iter()
+            .map(|item| {
+                Self::eligible(
+                    &log,
+                    account,
+                    item.message_id,
+                    item.expected_name.unwrap_or(""),
+                    item.expected_size,
+                )
+                .map(|doc| Self::proof(&doc))
+            })
+            .collect())
+    }
+
     async fn compare(
         &self,
         account: i64,
@@ -145,8 +181,16 @@ impl Documents for FakeNetwork {
                 "synthetic unsent",
             )));
         }
+        if matches!(outcome, Attempt::TransientIo) {
+            return Err(UploadAttemptError::NotSent(TelegramError::Io(
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "synthetic reset"),
+            )));
+        }
         if matches!(outcome, Attempt::Flood) {
             return Err(UploadAttemptError::FloodWait(Duration::from_secs(7)));
+        }
+        if matches!(outcome, Attempt::LongFlood) {
+            return Err(UploadAttemptError::FloodWait(Duration::from_secs(301)));
         }
         let id = log.documents.keys().copied().max().unwrap_or(100) + 1;
         let doc = FakeDocument {
@@ -568,6 +612,157 @@ async fn proof_reads_preserve_server_wait_and_verified_receipt() {
         Some(LocalFolderImportError::Wait { seconds: 17 })
     ));
     assert!(net.log.lock().unwrap().send.is_empty());
+}
+
+#[tokio::test]
+async fn batched_duplicate_verification_chunks_rpcs_isolates_tampered_and_falls_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("profile");
+    crate::storage::session_dir(&profile).unwrap();
+    let net = FakeNetwork::default();
+    net.log
+        .lock()
+        .unwrap()
+        .verify_batch_outcomes
+        .push_back(Attempt::TransientIo);
+
+    let mut hashed = Vec::new();
+    {
+        let mut s = open(&profile, HashMap::new(), false);
+        for i in 0..120usize {
+            let name = format!("f{i:03}.bin");
+            let payload = format!("payload-{i:03}");
+            let bytes = payload.as_bytes();
+            let src = tmp.path().join(&name);
+            fs::write(&src, bytes).unwrap();
+            let mut r = row(&name, bytes.len() as u64);
+            r.set("id", format!("id-{i:03}"));
+            let h = digest(bytes);
+            let p = part(0, 1, 0, bytes.len() as u64);
+            let msg_id = s.deliver_with(&net, &r, &src, p, h).await.unwrap().unwrap();
+            r.set("messageId", msg_id);
+            if i == 7 {
+                // Tamper with one document's remote identity.
+                net.log
+                    .lock()
+                    .unwrap()
+                    .documents
+                    .get_mut(&msg_id)
+                    .unwrap()
+                    .document_id += 99;
+            }
+            hashed.push((r, Ok(h)));
+        }
+    }
+
+    // Add one un-receipted existing file that must fall back to full download compare.
+    let fb_bytes = b"fallback-content";
+    let fb_id = 900;
+    net.existing(fb_id, "fallback.bin", fb_bytes, false);
+    let mut fb_row = row("fallback.bin", fb_bytes.len() as u64);
+    fb_row.set("id", "id-fallback");
+    fb_row.set("messageId", fb_id);
+    hashed.push((fb_row, Ok(digest(fb_bytes))));
+
+    let s = open(&profile, HashMap::new(), false);
+    let mut pauses = 0usize;
+    let mut on_pause = async |pause: RetryPause, _checked: usize| {
+        assert!(matches!(pause, RetryPause::Transient { .. }));
+        pauses += 1;
+    };
+    let summary = s
+        .verify_hashed_batch(&net, hashed, 0, 121, &mut on_pause)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.duplicates, 120); // 119 trusted + 1 fallback
+    assert_eq!(summary.batched, 119);
+    assert_eq!(summary.downloaded, 1);
+    assert_eq!(summary.unverified, 1); // tampered item #7 isolated
+    assert_eq!(summary.conflicts, 0);
+    assert_eq!(pauses, 1);
+
+    let log = net.log.lock().unwrap();
+    // 1 transient failure + 1 retry for first chunk (100 items) + 1 call for remaining 20 items = 3 calls.
+    assert_eq!(log.verify_batch_calls, 3);
+    assert_eq!(log.compare, vec![fb_id]);
+}
+
+#[test]
+fn global_stop_and_uncertain_classifiers_unwrap_transport_details() {
+    let wrapped_wait: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "FLOOD_WAIT",
+        reason: Box::new(LocalFolderImportError::Wait { seconds: 42 }),
+    }
+    .into();
+    let wrapped_receipt: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "IO",
+        reason: Box::new(LocalFolderImportError::ReceiptUnavailable),
+    }
+    .into();
+    let wrapped_uncertain: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "RPC_TIMEOUT",
+        reason: Box::new(LocalFolderImportError::RemoteUnverified),
+    }
+    .into();
+    let wrapped_not_sent: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "RESET",
+        reason: Box::new(LocalFolderImportError::TransferNotSent),
+    }
+    .into();
+
+    assert!(is_global_upload_stop(&wrapped_wait));
+    assert!(is_global_upload_stop(&wrapped_receipt));
+    assert!(!is_global_upload_stop(&wrapped_uncertain));
+    assert!(!is_global_upload_stop(&wrapped_not_sent));
+
+    let direct_uncertain: E = LocalFolderImportError::RemoteUnverified.into();
+    assert!(is_uncertain_upload_error(&wrapped_uncertain));
+    assert!(is_uncertain_upload_error(&direct_uncertain));
+    assert!(!is_uncertain_upload_error(&wrapped_wait));
+    assert!(!is_uncertain_upload_error(&wrapped_not_sent));
+}
+
+#[tokio::test]
+async fn uncertain_file_abandoned_allows_next_file_in_same_context_to_upload() {
+    let (_tmp, profile, source1) = fixture(b"first-bytes");
+    let source2 = _tmp.path().join("fixture2");
+    fs::write(&source2, b"second-bytes").unwrap();
+    let row1 = row("first.bin", 11);
+    let mut row2 = row("second.bin", 12);
+    row2.set("id", "synthetic-row-id-2");
+    let hash1 = digest(b"first-bytes");
+    let hash2 = digest(b"second-bytes");
+    let net = FakeNetwork::with_attempts(&[Attempt::LostReply, Attempt::Accept]);
+    let mut s = open(&profile, HashMap::new(), false);
+
+    let err = s
+        .deliver_with(&net, &row1, &source1, part(0, 1, 0, 11), hash1)
+        .await
+        .unwrap_err();
+    assert!(is_uncertain_upload_error(&err));
+    s.abandon_uncertain(&row1, hash1);
+
+    // Uncertain file stays skipped on re-delivery in the same context.
+    assert_eq!(
+        s.deliver_with(&net, &row1, &source1, part(0, 1, 0, 11), hash1)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Next unrelated file uploads and acknowledges cleanly without ReceiptUnavailable.
+    let sent = s
+        .deliver_with(&net, &row2, &source2, part(0, 1, 0, 12), hash2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent > 0);
+    let key1 = UploadKey::new(ACCOUNT, CHANNEL, &row1.full_path(), 11, hash1).unwrap();
+    let key2 = UploadKey::new(ACCOUNT, CHANNEL, &row2.full_path(), 12, hash2).unwrap();
+    assert!(s.journal.lookup(&key1).unwrap().pending.is_some());
+    assert!(s.journal.lookup(&key2).unwrap().is_complete());
+    assert_eq!(net.log.lock().unwrap().send.len(), 2);
 }
 
 #[path = "checkpoint_flow.rs"]

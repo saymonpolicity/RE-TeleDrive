@@ -330,6 +330,20 @@ mod entry {
             })
             .map(|path| local_report_target(Path::new(&path)))
             .transpose()?;
+        if !options.smoke
+            && brand_report.is_none()
+            && welcome_report.is_none()
+            && login_fixture.is_none()
+            && let Some(log_path) = re_teledrive_native::diag_log::default_log_path()
+        {
+            let _ = re_teledrive_native::diag_log::init(&log_path);
+            let mode = if live { "telegram" } else { "offline" };
+            let version = env!("CARGO_PKG_VERSION");
+            re_teledrive::diag::info("app", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(b, "event=start version={version} mode={mode}");
+            });
+        }
         let mode_navigation =
             (options.profile.is_none() || welcome_report.is_some()) && !options.smoke;
         let fixture_profile = login_fixture
@@ -433,10 +447,12 @@ mod entry {
         let lifecycle_requested = args.iter().any(|arg| arg == "--lifecycle-report");
         match parse(args).and_then(start) {
             Ok(()) => {
+                re_teledrive::diag::info("app", |b| b.push_str("event=exit status=ok"));
                 crate::window_lifecycle::record(crate::window_lifecycle::Event::Finished);
                 ExitCode::SUCCESS
             }
             Err(error) => {
+                re_teledrive::diag::warn("app", |b| b.push_str("event=exit status=err"));
                 crate::window_lifecycle::record(crate::window_lifecycle::Event::Failed);
                 if smoke || brand_probe || welcome_probe || login_probe {
                     eprintln!("RE-TeleDrive smoke failed: {error}");

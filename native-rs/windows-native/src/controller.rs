@@ -8,7 +8,10 @@ use crate::state::{
     AccountPresentation, Action, Auth, Language, LoginIssue, LoginStartupCase, Mode, Model,
     Preview, ProxyChange, ProxyFeedback, QrCode, Row, Scope, SearchSuggestions, Snapshot,
 };
-use crate::state::{DesktopPrefs, StorageSummary, SyncInterval, TransferNotice};
+use crate::state::{
+    DesktopPrefs, StorageSummary, SyncInterval, TransferDirection, TransferItem, TransferNotice,
+    TransferPanelState, TransferStatus,
+};
 use crate::thumbnail_cache::ThumbnailQueue;
 use re_teledrive::native_avatar::CurrentAccount;
 use re_teledrive::native_session::{
@@ -30,11 +33,13 @@ const PROFILE_LOCK_GRACE: Duration = Duration::from_millis(1500);
 const PROFILE_LOCK_POLL: Duration = Duration::from_millis(80);
 const MAX_LOCAL_BATCH: usize = 1000;
 const MAX_LIVE_BATCH: usize = 100;
+const SYNC_CATALOG_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Mailbox {
     frame: Option<Snapshot>,
     progress: Option<String>,
+    transfers: Option<TransferPanelState>,
     completed_io: bool,
     completed_views: usize,
     thumbnails_done: Option<u64>,
@@ -43,6 +48,7 @@ impl Mailbox {
     fn has_delivery(&self) -> bool {
         self.frame.is_some()
             || self.progress.is_some()
+            || self.transfers.is_some()
             || self.completed_io
             || self.completed_views != 0
             || self.thumbnails_done.is_some()
@@ -97,6 +103,24 @@ fn progress(shared: &Shared, text: String) {
     };
     wake_mailbox(wake);
     drop(old);
+}
+fn publish_transfers(shared: &Shared, transfers: TransferPanelState) {
+    let (old, wake) = {
+        let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+        (m.pending.transfers.replace(transfers), m.wake.clone())
+    };
+    wake_mailbox(wake);
+    drop(old);
+}
+fn next_transfer_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
+}
+fn path_basename(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into())
 }
 fn thumbnails_done(shared: &Shared, serial: u64) {
     let wake = {
@@ -208,6 +232,7 @@ impl Controller {
         let out = Arc::clone(&mailbox);
         let worker = thread::Builder::new()
             .name("RE-TeleDrive Session".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -359,6 +384,10 @@ impl Controller {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<(), String> {
+        if matches!(action, Action::ClearTransfers) {
+            self.snapshot.transfers.clear_finished();
+            return Ok(());
+        }
         if matches!(action, Action::Backup(crate::state::BackupRequest::Cancel))
             && let Some(cancel) = &self.snapshot.backup.cancel
         {
@@ -546,6 +575,7 @@ impl Controller {
         if let Some(Mailbox {
             frame,
             progress,
+            transfers,
             completed_io,
             completed_views,
             thumbnails_done,
@@ -576,11 +606,17 @@ impl Controller {
                 if suppress_account {
                     frame.account = None;
                 }
+                let kept_transfers = std::mem::take(&mut self.snapshot.transfers);
                 self.snapshot = frame;
+                self.snapshot.transfers = kept_transfers;
                 change = true;
             }
             if let Some(text) = progress {
                 self.snapshot.status = text;
+                change = true;
+            }
+            if let Some(transfers) = transfers {
+                self.snapshot.transfers = transfers;
                 change = true;
             }
             if self.closing {
@@ -601,6 +637,9 @@ impl Controller {
         }
         if worker_finished && mailbox_read {
             let panicked = self.worker.take().is_some_and(|w| w.join().is_err());
+            if panicked {
+                re_teledrive::diag::error("controller", |b| b.push_str("event=worker_panicked"));
+            }
             self.sender = None;
             self.snapshot.login_recovery = false;
             self.snapshot.file_info = None;
@@ -1118,6 +1157,11 @@ async fn run_actor(
 ) {
     let mut m = Model::new(mode);
     let language = startup_language();
+    re_teledrive::diag::info("controller", |b| {
+        use std::fmt::Write as _;
+        let kind = if mode.is_telegram() { "telegram" } else { "offline" };
+        let _ = write!(b, "event=actor_start mode={kind}");
+    });
     let (mut session, loaded_route) =
         match open_profile(&profile, mode, &mut stop, out, language).await {
             Some(Ok(opened)) => opened,
@@ -1173,6 +1217,7 @@ async fn run_actor(
                 _=stop.changed()=>break,
                 a=rx.recv()=>a,
                 result=backup.completed()=>{
+                    re_teledrive::diag::info("controller", |b| b.push_str("event=backup_finished"));
                     backup.finished(result,&mut session).await;
                     if backup.snapshot.view.as_ref().is_some_and(|v|v.mirror_channel.is_some()) {
                         storage_summary(&mut session,&mut m).await;
@@ -1186,6 +1231,7 @@ async fn run_actor(
                 },
                 _=wait_tick(backup_delay)=>{
                     if backup.tick() {
+                        re_teledrive::diag::info("controller", |b| b.push_str("event=backup_tick"));
                         m.frame.backup = backup.snapshot.clone();
                         publish(out, m.frame.clone(), false, 0);
                     }
@@ -1194,10 +1240,36 @@ async fn run_actor(
                 _=wait_for_sync(sync.next)=>{
                     let previous_catalog = m.frame.catalog_loaded;
                     m.frame.file_info = None;
+                    let sync_started = std::time::Instant::now();
+                    re_teledrive::diag::info("controller", |b| b.push_str("event=sync_start"));
                     let result = tokio::select! {
                         biased;
                         _=stop.changed()=>break,
-                        r=sync_catalog(&mut session, &mut m)=>r,
+                        r=tokio::time::timeout(SYNC_CATALOG_TIMEOUT, sync_catalog(&mut session, &mut m))=>match r {
+                            Ok(inner) => {
+                                match &inner {
+                                    Ok(()) => re_teledrive::diag::info("controller", |b| {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(b, "event=sync_done elapsed_ms={}", sync_started.elapsed().as_millis());
+                                    }),
+                                    Err(_) => re_teledrive::diag::warn("controller", |b| {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(b, "event=sync_err elapsed_ms={}", sync_started.elapsed().as_millis());
+                                    }),
+                                }
+                                inner
+                            }
+                            Err(_) => {
+                                re_teledrive::diag::warn("controller", |b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(b, "event=sync_timeout elapsed_ms={}", sync_started.elapsed().as_millis());
+                                });
+                                Err(m.frame.language.text(
+                                    "Catalog sync timed out. Retrying later.",
+                                    "Синхронизация каталога не ответила вовремя. Повторим позже.",
+                                ).into())
+                            }
+                        },
                     };
                     sync.ran(tokio::time::Instant::now(), result.is_ok());
                     if result.is_err() {
@@ -2242,6 +2314,68 @@ fn reveal_upload(m: &mut Model, status: &mut String) {
     }
 }
 
+fn format_folder_progress(
+    l: Language,
+    event: re_teledrive::native_session::FolderProgress,
+) -> String {
+    use re_teledrive::native_session::FolderProgress;
+    match event {
+        FolderProgress::Preparing => l
+            .text("Preparing folder upload…", "Подготавливаем загрузку папки…")
+            .into(),
+        FolderProgress::Checking { checked, total } => format!(
+            "{} {checked}/{total}…",
+            l.text("Checking existing files", "Проверяем существующие файлы")
+        ),
+        FolderProgress::Queue { .. } | FolderProgress::FileDone { .. } => String::new(),
+        FolderProgress::File {
+            number,
+            total,
+            part,
+            parts,
+        } => format!(
+            "{} {number}/{total} · {} {part}/{parts}",
+            l.text("Uploading file", "Загрузка файла"),
+            l.text("part", "часть")
+        ),
+        FolderProgress::SavingCatalog { files } => format!(
+            "{} ({files})…",
+            l.text("Updating folder catalog", "Обновляем каталог папки")
+        ),
+        FolderProgress::WaitToIndex { seconds, files } => format!(
+            "{} {seconds} {}. {} {files}.",
+            l.text("Telegram wait:", "Пауза Telegram:"),
+            l.text("sec", "сек"),
+            l.text(
+                "Receipts saved; waiting to update the folder:",
+                "Квитанции сохранены; ждём обновления папки:"
+            )
+        ),
+        FolderProgress::WaitToResume {
+            number,
+            total,
+            seconds,
+        } => format!(
+            "{} {seconds} {} · {} {number}/{total}…",
+            l.text("Telegram wait:", "Пауза Telegram:"),
+            l.text("sec", "сек"),
+            l.text("resuming file", "продолжим с файла")
+        ),
+        FolderProgress::Retrying {
+            number,
+            total,
+            attempt,
+            max_attempts,
+            seconds,
+        } => format!(
+            "{} {number}/{total} ({attempt}/{max_attempts}) {} {seconds} {}…",
+            l.text("Retrying file", "Повтор файла"),
+            l.text("in", "через"),
+            l.text("sec", "сек")
+        ),
+    }
+}
+
 fn upload_error(m: &mut Model, err: &(dyn std::error::Error + 'static)) -> String {
     let l = m.frame.language;
     match err.downcast_ref::<LocalFolderImportError>() {
@@ -2429,8 +2563,32 @@ async fn io_action(
             }
             let folder = folder_id(session.files(), m.frame.path())?;
             let total = paths.len();
+            let mut panel = TransferPanelState {
+                visible: true,
+                generation: next_transfer_generation(),
+                items: paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| TransferItem {
+                        id: (idx as u64) + 1,
+                        direction: TransferDirection::Upload,
+                        name: path_basename(p),
+                        size: std::fs::metadata(p).map_or(0, |meta| meta.len()),
+                        progress_pct: 0,
+                        status: TransferStatus::Pending,
+                        detail: String::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            publish_transfers(out, panel.clone());
             let mut counts = UploadCounts::default();
             for (i, path) in paths.iter().enumerate() {
+                if let Some(item) = panel.items.get_mut(i) {
+                    item.status = TransferStatus::Active;
+                    item.progress_pct = 15;
+                }
+                publish_transfers(out, panel.clone());
                 progress(
                     out,
                     format!(
@@ -2442,7 +2600,16 @@ async fn io_action(
                 );
                 match session.upload_path(path, folder.as_deref()).await {
                     Ok(value) => {
+                        if let Some(item) = panel.items.get_mut(i) {
+                            item.status = TransferStatus::Done;
+                            item.progress_pct = 100;
+                        }
+                        publish_transfers(out, panel.clone());
                         if !counts.observe(&value) {
+                            if let Some(item) = panel.items.get_mut(i) {
+                                item.status = TransferStatus::Error;
+                            }
+                            publish_transfers(out, panel.clone());
                             let reason = l.text(
                                 "Unexpected result. Check the catalog before retrying.",
                                 "Неожиданный результат. Проверьте каталог перед повтором.",
@@ -2456,9 +2623,19 @@ async fn io_action(
                             Some(LocalFolderImportError::RemoteEmptyFile)
                         ) =>
                     {
+                        if let Some(item) = panel.items.get_mut(i) {
+                            item.status = TransferStatus::Done;
+                            item.progress_pct = 100;
+                        }
+                        publish_transfers(out, panel.clone());
                         counts.empty += 1
                     }
                     Err(err) => {
+                        if let Some(item) = panel.items.get_mut(i) {
+                            item.status = TransferStatus::Error;
+                        }
+                        panel.phase_note = upload_error(m, err.as_ref());
+                        publish_transfers(out, panel.clone());
                         let reason = upload_error(m, err.as_ref());
                         let mut summary = counts.status(l);
                         if counts.uploaded > 0 || counts.recovered > 0 {
@@ -2488,6 +2665,11 @@ async fn io_action(
             }
         }
         Action::UploadFolder(source) => {
+            re_teledrive::diag::info("controller", |b| {
+                use std::fmt::Write as _;
+                let tg = m.frame.mode.is_telegram();
+                let _ = write!(b, "event=upload_folder_dispatch telegram={tg}");
+            });
             if !m.frame.can_upload_folder() {
                 return Err(l
                     .text(
@@ -2507,13 +2689,23 @@ async fn io_action(
                 .into(),
             );
             use crate::folder_source::FolderSourceError;
+            re_teledrive::diag::info("controller", |b| {
+                b.push_str("event=upload_folder_preflight_start");
+            });
             let tree = match tokio::task::spawn_blocking(move || {
                 crate::folder_source::preflight(&source, &profile)
             })
             .await
             {
-                Ok(Ok(tree)) => tree,
+                Ok(Ok(tree)) => {
+                    re_teledrive::diag::info("controller", |b| {
+                        use std::fmt::Write as _;
+                        let _ = write!(b, "event=upload_folder_preflight_ok entries={}", tree.entries.len());
+                    });
+                    tree
+                }
                 Ok(Err(FolderSourceError::Entries)) => {
+                    re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_preflight_err kind=entries"));
                     return Err(l
                         .text(
                             "More than 250,000 entries selected.",
@@ -2560,6 +2752,7 @@ async fn io_action(
                         .into());
                 }
                 _failure => {
+                    re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_preflight_err kind=io"));
                     #[cfg(test)]
                     match _failure {
                         Ok(Err(error)) => eprintln!("synthetic folder source preflight: {error:?}"),
@@ -2572,33 +2765,144 @@ async fn io_action(
                     ).into());
                 }
             };
+            let mut panel = TransferPanelState {
+                visible: true,
+                generation: next_transfer_generation(),
+                phase_note: l.text("Checking folder…", "Проверяем папку…").into(),
+                ..Default::default()
+            };
+            publish_transfers(out, panel.clone());
             let result = if m.frame.mode.is_telegram() {
                 progress(out, l.text("Uploading folder…", "Загружаем папку…").into());
                 session
                     .upload_folder_events(tree, folder.as_deref(), |event| {
-                        use re_teledrive::native_session::FolderProgress;
-                        let message = match event {
+                        use re_teledrive::native_session::{FolderFileOutcome, FolderProgress};
+                        match &event {
+                            FolderProgress::Preparing => {
+                                panel.phase_note = l
+                                    .text("Preparing upload…", "Подготовка загрузки…")
+                                    .into();
+                                panel.wait_secs = None;
+                            }
+                            FolderProgress::Checking { checked, total } => {
+                                panel.checking_done = *checked;
+                                panel.checking_total = *total;
+                                panel.phase_note = format!(
+                                    "{} {checked}/{total}",
+                                    l.text("Checking existing files", "Проверка файлов")
+                                );
+                                panel.wait_secs = None;
+                            }
+                            FolderProgress::Queue { items } => {
+                                panel.wait_secs = None;
+                                panel.phase_note.clear();
+                                panel.items = items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, (name, size))| TransferItem {
+                                        id: (idx as u64) + 1,
+                                        direction: TransferDirection::Upload,
+                                        name: name.clone(),
+                                        size: *size,
+                                        progress_pct: 0,
+                                        status: TransferStatus::Pending,
+                                        detail: String::new(),
+                                    })
+                                    .collect();
+                            }
                             FolderProgress::File {
                                 number,
-                                total,
+                                total: _,
                                 part,
                                 parts,
-                            } => format!(
-                                "{} {number}/{total} · {} {part}/{parts}",
-                                l.text("Uploading file", "Загрузка файла"),
-                                l.text("part", "часть")
-                            ),
-                            FolderProgress::WaitToIndex { seconds, files } => format!(
-                                "{} {seconds} {}. {} {files}.",
-                                l.text("Telegram wait:", "Пауза Telegram:"),
-                                l.text("sec", "сек"),
-                                l.text(
-                                    "Receipts saved; waiting to update the folder:",
-                                    "Квитанции сохранены; ждём обновления папки:"
-                                )
-                            ),
-                        };
-                        progress(out, message);
+                            } => {
+                                panel.wait_secs = None;
+                                panel.phase_note.clear();
+                                if let Some(idx) = number.checked_sub(1)
+                                    && let Some(item) = panel.items.get_mut(idx)
+                                {
+                                    item.status = TransferStatus::Active;
+                                    item.progress_pct = ((*part * 100) / (*parts).max(1))
+                                        .clamp(5, 95)
+                                        as u8;
+                                    item.detail = if *parts > 1 {
+                                        format!("{} {part}/{parts}", l.text("part", "часть"))
+                                    } else {
+                                        String::new()
+                                    };
+                                }
+                            }
+                            FolderProgress::FileDone {
+                                number,
+                                total: _,
+                                outcome,
+                            } => {
+                                panel.wait_secs = None;
+                                if let Some(idx) = number.checked_sub(1)
+                                    && let Some(item) = panel.items.get_mut(idx)
+                                {
+                                    match outcome {
+                                        FolderFileOutcome::Sent
+                                        | FolderFileOutcome::Recovered
+                                        | FolderFileOutcome::Skipped => {
+                                            item.status = TransferStatus::Done;
+                                            item.progress_pct = 100;
+                                            item.detail.clear();
+                                        }
+                                        FolderFileOutcome::Failed => {
+                                            item.status = TransferStatus::Error;
+                                            item.progress_pct = 0;
+                                            item.detail = l
+                                                .text("Skipped (error)", "Пропущен (ошибка)")
+                                                .into();
+                                        }
+                                    }
+                                }
+                            }
+                            FolderProgress::SavingCatalog { files } => {
+                                panel.wait_secs = None;
+                                panel.phase_note = format!(
+                                    "{} ({files})",
+                                    l.text("Updating catalog", "Обновляем каталог")
+                                );
+                            }
+                            FolderProgress::WaitToIndex { seconds, .. }
+                            | FolderProgress::WaitToResume { seconds, .. } => {
+                                panel.wait_secs = Some(*seconds);
+                                panel.phase_note = format!(
+                                    "{} {seconds} {}",
+                                    l.text("Telegram wait:", "Пауза Telegram:"),
+                                    l.text("s", "с")
+                                );
+                            }
+                            FolderProgress::Retrying {
+                                number,
+                                attempt,
+                                max_attempts,
+                                seconds,
+                                ..
+                            } => {
+                                panel.wait_secs = Some(*seconds);
+                                panel.phase_note = format!(
+                                    "{} {attempt}/{max_attempts} ({seconds} {})",
+                                    l.text("Retrying", "Повтор"),
+                                    l.text("s", "с")
+                                );
+                                if let Some(idx) = number.checked_sub(1)
+                                    && let Some(item) = panel.items.get_mut(idx)
+                                {
+                                    item.detail = format!(
+                                        "{} {attempt}/{max_attempts}",
+                                        l.text("Retry", "Повтор")
+                                    );
+                                }
+                            }
+                        }
+                        publish_transfers(out, panel.clone());
+                        let msg = format_folder_progress(l, event);
+                        if !msg.is_empty() {
+                            progress(out, msg);
+                        }
                     })
                     .await
             } else {
@@ -2606,10 +2910,42 @@ async fn io_action(
                 session.import_local_folder(tree, folder.as_deref()).await
             };
             let report = result.map_err(|err| {
+                re_teledrive::diag::warn("controller", |b| b.push_str("event=upload_folder_err"));
                 #[cfg(test)]
                 eprintln!("synthetic folder transaction error: {err:?}");
-                upload_error(m, err.as_ref())
+                let message = upload_error(m, err.as_ref());
+                panel.wait_secs = None;
+                panel.phase_note = message.clone();
+                for item in &mut panel.items {
+                    if item.status == TransferStatus::Active {
+                        item.status = TransferStatus::Error;
+                    }
+                }
+                publish_transfers(out, panel.clone());
+                message
             })?;
+            panel.wait_secs = None;
+            panel.phase_note.clear();
+            for item in &mut panel.items {
+                if item.status == TransferStatus::Active {
+                    item.status = TransferStatus::Done;
+                    item.progress_pct = 100;
+                }
+            }
+            if !panel.items.is_empty() || report.duplicates > 0 {
+                publish_transfers(out, panel);
+            } else {
+                panel.visible = false;
+                publish_transfers(out, panel);
+            }
+            re_teledrive::diag::info("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=upload_folder_done files={} folders={} recovered={} duplicates={} conflicts={} unverified={}",
+                    report.files, report.folders, report.recovered, report.duplicates, report.conflicts, report.unverified
+                );
+            });
             let counts = UploadCounts {
                 uploaded: report.files.saturating_sub(report.recovered),
                 recovered: report.recovered,
@@ -2644,6 +2980,7 @@ async fn io_action(
                 Ok(summary)
             }
         }
+        Action::ClearTransfers => Ok(String::new()),
         Action::DownloadSelection { ids, path } => {
             permits(m, "download")?;
             selected(m, &ids)?;
@@ -2672,11 +3009,39 @@ async fn io_action(
                 .row(&id)
                 .filter(|f| !f.is_dir)
                 .ok_or("Select a downloadable file")?;
-            session
-                .download_path(&f.id, &path)
-                .await
-                .map_err(|_| "Download did not complete; no file was overwritten")?;
-            Ok(l.text("Download finished", "Скачивание завершено").into())
+            let mut panel = TransferPanelState {
+                visible: true,
+                generation: next_transfer_generation(),
+                items: vec![TransferItem {
+                    id: 1,
+                    direction: TransferDirection::Download,
+                    name: f.name.clone(),
+                    size: f.size,
+                    progress_pct: 15,
+                    status: TransferStatus::Active,
+                    detail: String::new(),
+                }],
+                ..Default::default()
+            };
+            publish_transfers(out, panel.clone());
+            let dl_res = session.download_path(&f.id, &path).await;
+            match dl_res {
+                Ok(()) => {
+                    if let Some(item) = panel.items.get_mut(0) {
+                        item.status = TransferStatus::Done;
+                        item.progress_pct = 100;
+                    }
+                    publish_transfers(out, panel);
+                    Ok(l.text("Download finished", "Скачивание завершено").into())
+                }
+                Err(_) => {
+                    if let Some(item) = panel.items.get_mut(0) {
+                        item.status = TransferStatus::Error;
+                    }
+                    publish_transfers(out, panel);
+                    Err("Download did not complete; no file was overwritten".into())
+                }
+            }
         }
         Action::Preview(id) => {
             permits(m, "preview")?;
@@ -3916,5 +4281,67 @@ mod tests {
             invalid
         );
         close(&mut b);
+    }
+
+    #[test]
+    fn folder_progress_formats_all_variants_in_english_and_russian() {
+        use re_teledrive::native_session::{FolderFileOutcome, FolderProgress};
+        let samples: [fn() -> FolderProgress; 7] = [
+            || FolderProgress::Preparing,
+            || FolderProgress::Checking {
+                checked: 10,
+                total: 332,
+            },
+            || FolderProgress::File {
+                number: 4,
+                total: 20,
+                part: 1,
+                parts: 2,
+            },
+            || FolderProgress::SavingCatalog { files: 12 },
+            || FolderProgress::WaitToIndex {
+                seconds: 15,
+                files: 12,
+            },
+            || FolderProgress::WaitToResume {
+                number: 5,
+                total: 20,
+                seconds: 30,
+            },
+            || FolderProgress::Retrying {
+                number: 6,
+                total: 20,
+                attempt: 2,
+                max_attempts: 5,
+                seconds: 4,
+            },
+        ];
+        for make in samples {
+            let en = format_folder_progress(Language::English, make());
+            let ru = format_folder_progress(Language::Russian, make());
+            assert!(!en.trim().is_empty());
+            assert!(!ru.trim().is_empty());
+            assert_ne!(en, ru);
+        }
+        assert!(
+            format_folder_progress(
+                Language::English,
+                FolderProgress::Queue {
+                    items: vec![("a.bin".into(), 10)],
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            format_folder_progress(
+                Language::Russian,
+                FolderProgress::FileDone {
+                    number: 1,
+                    total: 1,
+                    outcome: FolderFileOutcome::Sent,
+                }
+            )
+            .is_empty()
+        );
     }
 }

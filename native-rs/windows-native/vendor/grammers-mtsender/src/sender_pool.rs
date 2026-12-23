@@ -17,7 +17,7 @@ use grammers_tl_types::{self as tl, enums};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::{fmt, panic};
+use std::fmt;
 use tokio::task::AbortHandle;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -172,10 +172,8 @@ impl SenderPoolRunner {
             tokio::select! {
                 biased;
                 completion = self.connection_pool.join_next(), if !self.connection_pool.is_empty() => {
-                    if let Err(err) = completion.unwrap() {
-                        if let Ok(reason) = err.try_into_panic() {
-                            panic::resume_unwind(reason);
-                        }
+                    if let Some(Err(err)) = completion {
+                        log::warn!("sender task ended abnormally: {err}");
                     }
                     self.connections
                         .retain(|connection| !connection.abort_handle.is_finished());
@@ -206,12 +204,16 @@ impl SenderPoolRunner {
                     return ControlFlow::Continue(());
                 };
 
-                let connection = match self
+                self.connections.retain(|connection| {
+                    !connection.rpc_tx.is_closed() && !connection.abort_handle.is_finished()
+                });
+
+                let rpc_tx = match self
                     .connections
                     .iter()
                     .find(|connection| connection.dc_id == dc_id)
                 {
-                    Some(connection) => connection,
+                    Some(connection) => connection.rpc_tx.clone(),
                     None => {
                         let sender = match self.connect_sender(&dc_option).await {
                             Ok(t) => t,
@@ -230,15 +232,16 @@ impl SenderPoolRunner {
                             rpc_rx,
                             self.updates_tx.clone(),
                         ));
+                        let rpc_tx_clone = rpc_tx.clone();
                         self.connections.push(ConnectionInfo {
                             dc_id,
                             rpc_tx,
                             abort_handle,
                         });
-                        self.connections.last().unwrap()
+                        rpc_tx_clone
                     }
                 };
-                let _ = connection.rpc_tx.send(Rpc { body, tx });
+                let _ = rpc_tx.send(Rpc { body, tx });
                 ControlFlow::Continue(())
             }
             Request::Disconnect { dc_id } => {
@@ -335,23 +338,17 @@ impl SenderPoolRunner {
                         auth_key: None,
                     });
                 if option.ipv6 {
-                    dc_option.ipv6 = SocketAddrV6::new(
-                        option
-                            .ip_address
-                            .parse()
-                            .expect("Telegram to return a valid IPv6 address"),
-                        option.port as _,
-                        0,
-                        0,
-                    );
+                    let Ok(ip) = option.ip_address.parse() else {
+                        log::warn!("ignoring invalid IPv6 address for DC {}", option.id);
+                        return;
+                    };
+                    dc_option.ipv6 = SocketAddrV6::new(ip, option.port as _, 0, 0);
                 } else {
-                    dc_option.ipv4 = SocketAddrV4::new(
-                        option
-                            .ip_address
-                            .parse()
-                            .expect("Telegram to return a valid IPv4 address"),
-                        option.port as _,
-                    );
+                    let Ok(ip) = option.ip_address.parse() else {
+                        log::warn!("ignoring invalid IPv4 address for DC {}", option.id);
+                        return;
+                    };
+                    dc_option.ipv4 = SocketAddrV4::new(ip, option.port as _);
                     if dc_option.ipv6.ip().to_bits() == 0 {
                         dc_option.ipv6 = SocketAddrV6::new(
                             dc_option.ipv4.ip().to_ipv6_mapped(),

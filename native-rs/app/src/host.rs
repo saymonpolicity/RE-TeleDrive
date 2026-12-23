@@ -1084,7 +1084,6 @@ impl App {
         source: &Path,
         folder_id: Option<&str>,
     ) -> Result<Value, E> {
-        use tokio::io::{AsyncReadExt, BufReader};
         self.check_ready()?;
         if self.live_requested && !self.can_native_upload() {
             return Err("remote upload unavailable".into());
@@ -1115,45 +1114,23 @@ impl App {
         let source = ordinary_native_file(source).await?;
         let before = source.metadata().await?;
         let expected = before.len();
-        if self.live_requested && expected == 0 {
-            return Err(LocalFolderImportError::RemoteFileLimit.into());
+        if self.live_requested {
+            native_folder::document_parts(expected)?;
         }
-        // A complete snapshot is staged before sending or committing. No source
-        // writes; a short or growing source leaves no visible catalog object.
-        let objects = self.profile.join("objects");
-        storage::session_dir(&objects)?;
-        let tmp = tempfile::NamedTempFile::new_in(&objects)?;
-        let mut dst = tokio::fs::File::from_std(tmp.reopen()?);
-        let mut src = BufReader::with_capacity(256 * 1024, source.take(expected.saturating_add(1)));
-        if tokio::io::copy_buf(&mut src, &mut dst).await? != expected {
-            return Err("source size changed during upload".into());
-        }
-        let after = src.into_inner().into_inner().metadata().await?;
-        if native_source_changed(&before, &after) {
-            return Err("source changed during upload".into());
-        }
-        dst.flush().await?;
-        dst.sync_all().await?;
-        drop(dst);
         let id = uuid::Uuid::new_v4().to_string();
         let row = native_folder::file_record(&dir, name, &id, expected, now());
+        let plan = native_folder::Plan::single(row, source.into_std().await)?;
+        // Use the identical preflight/queue for either picker; a large direct file
+        // need not consume staging disk just to discover insufficient catalog room.
         if self.live_requested {
-            self.publish_upload(
-                native_folder::UploadBatch {
-                    records: vec![row],
-                    payloads: vec![(
-                        id.clone(),
-                        native_folder::UploadSource::Staged(tmp.into_temp_path()),
-                    )],
-                },
-                |_, _, _, _| {},
-            )
-            .await?;
+            let (batch, _) = plan.stage_remote(&self.profile).await?;
+            self.publish_upload(batch, |_, _, _, _| {}).await?;
         } else {
-            tmp.persist_noclobber(objects.join(&id))?;
-            let mut files = self.files.clone();
-            files.push(row);
-            self.save(files).await?;
+            plan.check_local_catalog(&self.files)?;
+            let (rows, _) = plan.stage(&self.profile).await?.into_catalog_additions();
+            let mut next = self.files.clone();
+            next.extend(rows);
+            self.save(next).await?;
         }
         Ok(json!({"ok":true,"id":id,"size":expected}))
     }
@@ -1230,7 +1207,7 @@ impl App {
                 return Err(LocalFolderImportError::CatalogCapacity.into());
             }
         }
-        let total_files = batch.payloads.len();
+        let total_files = batch.file_count();
         let mut current_file = 0usize;
         next.truncate(self.files.len());
 
@@ -1240,23 +1217,22 @@ impl App {
         let added = batch
             .send(async |row, path, part| {
                 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                if part.index == 0 { current_file += 1; }
-                progress(current_file, total_files, part.index + 1, part.count);
-                let name = row.name();
-                let (document, mut caption) = if part.count == 1 {
-                    (name.to_owned(), format!("teledrive_file:{}", json!({"folder":row.folder_path()})))
-                } else {
-                    let tag = if part.index == 0 { "teledrive_file" } else { "teledrive_file_part" };
-                    (format!("{name}.part{:03}", part.index + 1), format!("{tag}:{}", json!({
-                        "folder":row.folder_path(),"name":name,"seg":part.index,"totalSegs":part.count})))
-                };
-                if caption.encode_utf16().count() > 1024 {
-                    let tag = if part.index == 0 { "teledrive_file" } else { "teledrive_file_part" };
-                    caption = format!("{tag}:{}", json!({"folder":"/","name":name,"seg":part.index,"totalSegs":part.count}));
+                if part.index == 0 {
+                    current_file += 1;
                 }
+                progress(current_file, total_files, part.index + 1, part.count);
+                let (document, caption) = part.wire_labels(row);
                 let mut f = tokio::fs::File::open(path).await?;
                 f.seek(std::io::SeekFrom::Start(part.offset)).await?;
-                Ok(t.upload_stream(channel, &mut f.take(part.size), part.size, &document, row.mime(), &caption).await?)
+                Ok(t.upload_stream(
+                    channel,
+                    &mut f.take(part.size),
+                    part.size,
+                    &document,
+                    row.mime(),
+                    &caption,
+                )
+                .await?)
             })
             .await
             .map_err(|_| LocalFolderImportError::RemoteUnverified)?;

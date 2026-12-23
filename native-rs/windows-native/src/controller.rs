@@ -2203,6 +2203,8 @@ async fn io_action(
             }
             let folder = folder_id(session.files(), m.frame.path())?;
             let total = paths.len();
+            let mut uploaded = 0;
+            let mut skipped = 0;
             for (i, path) in paths.iter().enumerate() {
                 progress(
                     out,
@@ -2210,36 +2212,34 @@ async fn io_action(
                 );
                 if let Err(err) = session.upload_path(path, folder.as_deref()).await {
                     let reason = match err.downcast_ref::<LocalFolderImportError>() {
-                        Some(LocalFolderImportError::CatalogCapacity) => l.text(
-                    "Not enough room in the channel history that this client can verify.",
-                    "Загрузка превысит доступный для проверки размер истории канала.",
-                ),
-                Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                            "Telegram requires nonempty files and at most 65,536 parts per file.",
-                            "Для Telegram файл должен быть непустым и содержать не более 65 536 частей.",
-                        ),
+                        Some(LocalFolderImportError::RemoteEmptyFile) => { skipped += 1; continue; }
+                        Some(LocalFolderImportError::CatalogCapacity) => l.text("Not enough room in the channel history this client can verify.", "Загрузка превысит доступный для проверки размер истории канала."),
+                        Some(LocalFolderImportError::RemoteFileLimit) => l.text("This file exceeds this client's 65,536-segment limit.", "Для этого файла требуется больше 65 536 частей, чем поддерживает приложение."),
                         Some(LocalFolderImportError::RemoteUnverified) => {
                             m.frame.catalog_loaded = false;
-                            l.text(
-                                "Check the channel and refresh before retrying.",
-                                "Проверьте канал и обновите диск перед повтором.",
-                            )
+                            l.text("Check the channel and refresh before retrying.", "Проверьте канал и обновите диск перед повтором.")
                         }
-                        _ => l.text(
-                            "The next upload could not be confirmed.",
-                            "Следующую загрузку не удалось подтвердить.",
-                        ),
+                        _ => l.text("The next upload could not be confirmed.", "Следующую загрузку не удалось подтвердить."),
                     };
                     return Err(format!(
-                        "{} {i}/{total}. {reason}",
-                        l.text("Uploaded", "Загружено")
+                        "{} {uploaded}/{total}. {} {skipped}. {reason}",
+                        l.text("Uploaded", "Загружено"),
+                        l.text("Empty files skipped:", "Пропущено пустых:")
                     ));
                 }
+                uploaded += 1;
             }
-            Ok(format!(
-                "{} {total}",
+            let mut summary = format!(
+                "{} {uploaded}",
                 l.text("Files uploaded:", "Файлов загружено:")
-            ))
+            );
+            if skipped != 0 {
+                summary.push_str(&format!(
+                    ". {} {skipped}",
+                    l.text("Empty files skipped:", "Пропущено пустых:")
+                ));
+            }
+            Ok(summary)
         }
         Action::UploadFolder(source) => {
             if !m.frame.can_upload_folder() {
@@ -2372,8 +2372,8 @@ async fn io_action(
                     "Загрузка превысит доступный для проверки размер истории канала.",
                 ),
                 Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                        "Telegram requires nonempty files and at most 65,536 parts per file. Nothing was sent.",
-                        "Для Telegram файл должен быть непустым и содержать не более 65 536 частей. Ничего не отправлено.",
+                        "This file exceeds this client’s 65,536-segment limit. Nothing was sent.",
+                        "Для файла требуется больше 65 536 частей, чем поддерживает приложение. Ничего не отправлено.",
                     ),
                     Some(LocalFolderImportError::PublicationUnverified) => l.text(
                         "Could not confirm the catalog update. Reopen the Drive before retrying.",
@@ -2385,10 +2385,18 @@ async fn io_action(
                     ),
                 }.to_owned()
             })?;
-            Ok(match l {
+            let mut summary = match l {
                 Language::Russian => format!("Папок: {}, файлов: {}", report.folders, report.files),
                 _ => format!("Folders: {}, files: {}", report.folders, report.files),
-            })
+            };
+            if report.skipped_empty > 0 {
+                summary.push_str(&format!(
+                    ". {} {}",
+                    l.text("Empty files skipped:", "Пропущено пустых:"),
+                    report.skipped_empty
+                ));
+            }
+            Ok(summary)
         }
         Action::DownloadSelection { ids, path } => {
             permits(m, "download")?;

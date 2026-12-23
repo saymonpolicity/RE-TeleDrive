@@ -83,6 +83,8 @@ pub struct LocalFolderImportReport {
     /// Includes the selected root, even when empty.
     pub folders: usize,
     pub files: usize,
+    /// The Telegram queue cannot send empty documents. Offline imports retain them.
+    pub skipped_empty: usize,
     /// Exact file bytes copied; directories contribute no bytes.
     pub bytes: u64,
 }
@@ -95,6 +97,7 @@ pub enum LocalFolderImportError {
     /// Telegram may have accepted files before the catalog was confirmed.
     RemoteUnverified,
     RemoteFileLimit,
+    RemoteEmptyFile,
     CatalogCapacity,
     LocalCatalogCapacity,
     /// Catalog publication may have happened; reopen to check before retrying.
@@ -108,9 +111,8 @@ impl std::fmt::Display for LocalFolderImportError {
                 "the selected upload would exceed the safely verifiable channel history"
             }
             Self::RemoteUnverified => "check the channel and refresh before retrying",
-            Self::RemoteFileLimit => {
-                "Telegram cannot upload an empty document or represent this many segments"
-            }
+            Self::RemoteEmptyFile => "Telegram cannot upload an empty document",
+            Self::RemoteFileLimit => "this client cannot represent that many segments",
             Self::DestinationConflict => "the destination already contains this name or subtree",
             Self::PublicationUnverified => {
                 "folder catalog publication unverified; reopen the profile before retrying"
@@ -131,7 +133,7 @@ pub fn valid_local_folder_component(name: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\'))
 }
 
-pub(crate) struct Payload {
+struct Payload {
     id: String,
     source: SelectedSource,
     expected: u64,
@@ -484,22 +486,14 @@ async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath
 /// snapshot is never passed to the sender for modification.
 pub(crate) struct UploadBatch {
     pub records: Vec<cat::TeleFile>,
-    pub payloads: Vec<(String, UploadSource)>,
-}
-pub(crate) enum UploadSource {
-    Staged(TempPath),
-    Selected(Payload, std::sync::Arc<std::path::PathBuf>),
-}
-impl UploadSource {
-    async fn snapshot(self) -> Result<TempPath, E> {
-        match self {
-            Self::Staged(path) => Ok(path),
-            Self::Selected(payload, dir) => Ok(stage_payload(payload, &dir).await?.1),
-        }
-    }
+    payloads: Vec<Payload>,
+    directory: std::path::PathBuf,
 }
 
 impl UploadBatch {
+    pub(crate) fn file_count(&self) -> usize {
+        self.payloads.len()
+    }
     pub(crate) fn prepare(&mut self, channel: i64) -> Result<(), E> {
         // Check the entire ticket count before constructing per-part placeholder arrays.
         // Otherwise huge sparse files could exhaust memory before the history guard runs.
@@ -519,11 +513,12 @@ impl UploadBatch {
         for row in &mut self.records {
             row.set("channelId", channel.to_string());
             if !row.is_dir() {
-                if payloads.next().map(|p| p.0.as_str()) != Some(row.id()) {
+                if payloads.next().map(|p| p.id.as_str()) != Some(row.id()) {
                     return Err("missing or mismatched staged payload".into());
                 }
                 row.0.remove("nativeBlob");
-                // Dry-run catalog packing with a worst-case message ID before sending.
+                // Use maximum-width IDs in the preflight. Actual compression can differ:
+                // always validate and confirm the catalog again after the real IDs arrive.
                 let bytes = row.number("size");
                 let count = segment_count(bytes, DOCUMENT_BYTES)?;
                 row.set("messageId", i32::MAX);
@@ -559,7 +554,7 @@ impl UploadBatch {
         mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part) -> Result<i32, E>,
     ) -> Result<Vec<cat::TeleFile>, E> {
         let mut received = HashSet::new();
-        for (row, (_, file)) in self
+        for (row, payload) in self
             .records
             .iter_mut()
             .filter(|r| !r.is_dir())
@@ -567,7 +562,7 @@ impl UploadBatch {
         {
             let bytes = row.number("size");
             let count = segment_count(bytes, chunk)?;
-            let file = file.snapshot().await?;
+            let (_, file) = stage_payload(payload, &self.directory).await?;
             let mut segments = Vec::new();
             for index in 0..count {
                 let offset = index * chunk;
@@ -608,7 +603,48 @@ pub(crate) struct Part {
     pub offset: u64,
     pub size: u64,
 }
+pub(crate) fn document_parts(size: u64) -> Result<u64, E> {
+    segment_count(size, DOCUMENT_BYTES)
+}
+
+impl Part {
+    pub(crate) fn wire_labels(self, row: &cat::TeleFile) -> (String, String) {
+        let name = row.name();
+        let document = if self.count == 1 {
+            name.to_owned()
+        } else {
+            format!("{name}.part{:03}", self.index + 1)
+        };
+        let tag = if self.index == 0 {
+            "teledrive_file:"
+        } else {
+            "teledrive_file_part:"
+        };
+        let mut folder = row.folder_path();
+        loop {
+            let data = if self.count == 1 {
+                serde_json::json!({"folder":folder})
+            } else {
+                serde_json::json!({"folder":folder,"name":name,"seg":self.index,"totalSegs":self.count})
+            };
+            let caption = format!("{tag}{data}");
+            // Validated file basenames are <=255 UTF-8 bytes and contain no control
+            // characters, so even an all-escaped basename fits at the root.
+            if caption.encode_utf16().count() <= 1024 || folder == "/" {
+                return (document, caption);
+            }
+            folder = folder
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("/");
+        }
+    }
+}
 fn segment_count(size: u64, chunk: u64) -> Result<u64, E> {
+    if size == 0 {
+        return Err(LocalFolderImportError::RemoteEmptyFile.into());
+    }
     let n = size.div_ceil(chunk);
     if !(1..=MAX_SEGMENTS).contains(&n) {
         return Err(LocalFolderImportError::RemoteFileLimit.into());
@@ -617,6 +653,25 @@ fn segment_count(size: u64, chunk: u64) -> Result<u64, E> {
 }
 
 impl Plan {
+    pub(crate) fn single(row: cat::TeleFile, file: File) -> Result<Self, E> {
+        let expected = row.number("size");
+        let source = SelectedSource::from_file(file)?;
+        observed_source(&source.seen, expected)?;
+        Ok(Self {
+            payloads: vec![Payload {
+                id: row.id().to_owned(),
+                source,
+                expected,
+            }],
+            records: vec![row],
+            report: LocalFolderImportReport {
+                files: 1,
+                bytes: expected,
+                ..Default::default()
+            },
+        })
+    }
+
     pub(crate) fn check_local_catalog(&self, current: &[cat::TeleFile]) -> Result<(), E> {
         // Matches serde_json's compact JSON array as used by storage::file_json.
         // Preflight before persisting blobs rather than leaving orphaned copies on a known failure.
@@ -633,15 +688,17 @@ impl Plan {
     }
 
     pub(crate) async fn stage_remote(
-        self,
+        mut self,
         profile: &Path,
     ) -> Result<(UploadBatch, LocalFolderImportReport), E> {
-        if self
-            .payloads
-            .iter()
-            .any(|p| segment_count(p.expected, DOCUMENT_BYTES).is_err())
-        {
-            return Err(LocalFolderImportError::RemoteFileLimit.into());
+        // Upstream skips empty Telegram documents with a notice; preserve the
+        // parent directory and account for skipped files in the final UI.
+        self.payloads.retain(|p| p.expected != 0);
+        self.records.retain(|r| r.is_dir() || r.number("size") != 0);
+        self.report.skipped_empty = self.report.files - self.payloads.len();
+        self.report.files = self.payloads.len();
+        for p in &self.payloads {
+            document_parts(p.expected)?;
         }
         let dir = profile.join("objects");
         ordinary_private_object_dir(profile)?;
@@ -649,16 +706,11 @@ impl Plan {
         ordinary_private_object_dir(&dir)?;
         // Snapshot one logical file at a time; publishing an index still waits for all
         // acknowledged documents. A failed/cancelled transfer drops only our temporary file.
-        let dir = std::sync::Arc::new(dir);
-        let payloads = self
-            .payloads
-            .into_iter()
-            .map(|p| (p.id.clone(), UploadSource::Selected(p, dir.clone())))
-            .collect();
         Ok((
             UploadBatch {
                 records: self.records,
-                payloads,
+                payloads: self.payloads,
+                directory: dir,
             },
             self.report,
         ))
@@ -822,6 +874,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn multipart_recovery_captions_keep_the_longest_fitting_ancestor_and_marker() {
+        let parent = format!("/keep/{}", "x".repeat(950));
+        let path = format!("{parent}/{}", "😀".repeat(60));
+        let row = file_record(&path, "review.txt", "id", 10, 1);
+        let part = Part {
+            index: 1,
+            count: 2,
+            offset: 5,
+            size: 5,
+        };
+        let (name, caption) = part.wire_labels(&row);
+        assert_eq!(name, "review.txt.part002");
+        assert!(caption.encode_utf16().count() <= 1024);
+        let data: serde_json::Value =
+            serde_json::from_str(caption.strip_prefix("teledrive_file_part:").unwrap()).unwrap();
+        assert_eq!(
+            data["folder"],
+            if format!(
+                "teledrive_file_part:{}",
+                serde_json::json!({"folder":parent,"name":"review.txt","seg":1,"totalSegs":2})
+            )
+            .encode_utf16()
+            .count()
+                <= 1024
+            {
+                parent
+            } else {
+                "/keep".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn large_queue_uploads_every_nonempty_file_and_reports_only_empty_files_as_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        storage::session_dir(&profile).unwrap();
+        let src = tmp.path().join("src");
+        fs::write(&src, b"content").unwrap();
+        let zero = tmp.path().join("zero");
+        fs::write(&zero, []).unwrap();
+        let mut entries: Vec<_> = (0..300)
+            .map(|i| file(&src, &[&format!("item{i:03}")], 7))
+            .collect();
+        entries.push(file(&zero, &["empty"], 0));
+        entries.push(directory(&["emptydir"]));
+        let (mut batch, report) = plan(&[], None, tree("pack", entries), 1)
+            .unwrap()
+            .stage_remote(&profile)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                report.files,
+                report.skipped_empty,
+                report.folders,
+                report.bytes
+            ),
+            (300, 1, 2, 2100)
+        );
+        batch.prepare(-100123).unwrap();
+        let mut n = 0;
+        let rows = batch
+            .send(async |_, path, p| {
+                assert_eq!(fs::read(path)?, b"content");
+                assert_eq!(p.count, 1);
+                n += 1;
+                Ok(n)
+            })
+            .await
+            .unwrap();
+        assert_eq!(n, 300);
+        assert_eq!(rows.len(), 302);
+        assert!(rows.iter().any(|r| r.is_dir() && r.name() == "emptydir"));
+        assert!(rows.iter().all(|r| r.name() != "empty"));
+    }
     #[tokio::test]
     async fn a_changed_queued_file_is_not_sent() {
         let tmp = tempfile::tempdir().unwrap();
@@ -919,6 +1048,7 @@ mod tests {
         assert_eq!(
             report,
             LocalFolderImportReport {
+                skipped_empty: 0,
                 folders: 4,
                 files: 2,
                 bytes: bytes.len() as u64
@@ -978,6 +1108,7 @@ mod tests {
         assert_eq!(
             report,
             LocalFolderImportReport {
+                skipped_empty: 0,
                 folders: 1,
                 files: 0,
                 bytes: 0

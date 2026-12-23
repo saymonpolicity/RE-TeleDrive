@@ -688,5 +688,40 @@ async fn batched_duplicate_verification_chunks_rpcs_isolates_tampered_and_falls_
     assert_eq!(log.compare, vec![fb_id]);
 }
 
+#[test]
+fn global_stop_and_uncertain_classifiers_unwrap_transport_details() {
+    let wrapped_wait: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "FLOOD_WAIT",
+        reason: Box::new(LocalFolderImportError::Wait { seconds: 42 }),
+    }
+    .into();
+    let wrapped_receipt: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "IO",
+        reason: Box::new(LocalFolderImportError::ReceiptUnavailable),
+    }
+    .into();
+    let wrapped_uncertain: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "RPC_TIMEOUT",
+        reason: Box::new(LocalFolderImportError::RemoteUnverified),
+    }
+    .into();
+    let wrapped_not_sent: E = LocalFolderImportError::TransportDetail {
+        diagnostic: "RESET",
+        reason: Box::new(LocalFolderImportError::TransferNotSent),
+    }
+    .into();
+
+    assert!(is_global_upload_stop(&wrapped_wait));
+    assert!(is_global_upload_stop(&wrapped_receipt));
+    assert!(!is_global_upload_stop(&wrapped_uncertain));
+    assert!(!is_global_upload_stop(&wrapped_not_sent));
+
+    let direct_uncertain: E = LocalFolderImportError::RemoteUnverified.into();
+    assert!(is_uncertain_upload_error(&wrapped_uncertain));
+    assert!(is_uncertain_upload_error(&direct_uncertain));
+    assert!(!is_uncertain_upload_error(&wrapped_wait));
+    assert!(!is_uncertain_upload_error(&wrapped_not_sent));
+}
+
 #[path = "checkpoint_flow.rs"]
 mod checkpoint_flow;

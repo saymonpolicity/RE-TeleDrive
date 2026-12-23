@@ -167,6 +167,41 @@ const VERIFY_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const VERIFY_CHUNK_SIZE: usize = 64;
 const HASH_CONCURRENCY: usize = 4;
 
+fn unwrap_folder_error(err: &LocalFolderImportError) -> &LocalFolderImportError {
+    let mut current = err;
+    while let LocalFolderImportError::TransportDetail { reason, .. } = current {
+        current = reason;
+    }
+    current
+}
+
+/// Returns `true` when an upload error requires stopping the whole folder run
+/// rather than skipping just the current file.
+pub(super) fn is_global_upload_stop(err: &E) -> bool {
+    let Some(folder) = err.downcast_ref::<LocalFolderImportError>() else {
+        return false;
+    };
+    matches!(
+        unwrap_folder_error(folder),
+        LocalFolderImportError::Wait { .. }
+            | LocalFolderImportError::ReceiptUnavailable
+            | LocalFolderImportError::CatalogCapacity
+            | LocalFolderImportError::LocalCatalogCapacity
+            | LocalFolderImportError::PublicationUnverified
+    )
+}
+
+/// Returns `true` when Telegram's reply to a send attempt was lost or uncertain.
+pub(super) fn is_uncertain_upload_error(err: &E) -> bool {
+    let Some(folder) = err.downcast_ref::<LocalFolderImportError>() else {
+        return false;
+    };
+    matches!(
+        unwrap_folder_error(folder),
+        LocalFolderImportError::RemoteUnverified
+    )
+}
+
 fn diag_error_code(err: &E) -> &'static str {
     if let Some(tg) = err.downcast_ref::<re_teledrive_telegram::Error>() {
         return tg.upload_diagnostic().unwrap_or("telegram_error");
@@ -1123,10 +1158,90 @@ impl ContextState {
                 })?;
                 Err(DeliverFailure::FloodWait(wait_seconds(d)))
             }
-            Err(UploadAttemptError::Uncertain(error)) => Err(DeliverFailure::Fatal(
-                transport_detail(&error, LocalFolderImportError::RemoteUnverified),
-            )),
+            Err(UploadAttemptError::Uncertain(error)) => {
+                let code = error.upload_diagnostic().unwrap_or("unknown");
+                crate::diag::warn("upload", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(b, "event=deliver_uncertain diag={code}");
+                });
+                Err(DeliverFailure::Fatal(transport_detail(
+                    &error,
+                    LocalFolderImportError::RemoteUnverified,
+                )))
+            }
         }
+    }
+
+    /// Best-effort read-only reconciliation after an uncertain single-part send.
+    ///
+    /// Scans the latest 25 channel messages after a brief settle delay and
+    /// recovers the document receipt only when caption, metadata, and SHA-256
+    /// bytes match exactly.
+    pub(super) async fn reconcile_uncertain(
+        &mut self,
+        t: &Telegram,
+        c: &StorageChannel,
+        row: &cat::TeleFile,
+        part: native_folder::Part,
+        digest: [u8; 32],
+    ) -> Result<Option<i32>, E> {
+        if c.id != self.channel || part.count != 1 {
+            return Ok(None);
+        }
+        let key = UploadKey::new(
+            self.account,
+            self.channel,
+            &row.full_path(),
+            row.number("size"),
+            digest,
+        )?;
+        let (document, caption) = part.wire_labels(row);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let messages = match tokio::time::timeout(VERIFY_DOC_TIMEOUT, t.history(c, None, 25)).await
+        {
+            Ok(Ok(list)) => list,
+            _ => return Ok(None),
+        };
+        let Some(candidate) = messages.into_iter().find(|m| {
+            !self.referenced.contains(&m.id)
+                && m.text.trim() == caption
+                && m.file
+                    .as_ref()
+                    .is_some_and(|f| f.name == document && f.size == part.size)
+        }) else {
+            return Ok(None);
+        };
+        let mut sink = HashSink::default();
+        let Ok(proof) = OwnedDocuments { t, c }
+            .compare(
+                self.account,
+                candidate.id,
+                &document,
+                part.size,
+                Some(&caption),
+                &mut sink,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        if proof.message_id != candidate.id
+            || proof.size != part.size
+            || proof.document_id == 0
+            || sink.count != part.size
+            || <[u8; 32]>::from(sink.state.finalize()) != digest
+        {
+            return Ok(None);
+        }
+        self.journal
+            .ack(&key, proof.message_id, proof.document_id)
+            .map_err(|_| LocalFolderImportError::ReceiptUnavailable)?;
+        self.recovered += 1;
+        crate::diag::info("upload", |b| {
+            use std::fmt::Write as _;
+            let _ = write!(b, "event=uncertain_recovered msg_id={}", proof.message_id);
+        });
+        Ok(Some(proof.message_id))
     }
     pub(super) fn conflicts(&self) -> usize {
         self.conflicts

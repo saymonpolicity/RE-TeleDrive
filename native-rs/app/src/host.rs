@@ -1689,7 +1689,7 @@ impl App {
                             });
                             let before_part_recovered = scope.recovered();
                             let part_started = std::time::Instant::now();
-                            let sent = scope
+                            let sent = match scope
                                 .deliver_resilient(t, c, row, path, part, digest, async |pause| {
                                     match pause {
                                         upload_resume::RetryPause::FloodWait { seconds } => {
@@ -1734,7 +1734,42 @@ impl App {
                                         }
                                     }
                                 })
-                                .await?;
+                                .await
+                            {
+                                Ok(id) => id,
+                                Err(err) if upload_resume::is_global_upload_stop(&err) => {
+                                    return Err(err);
+                                }
+                                Err(err) if upload_resume::is_uncertain_upload_error(&err) => {
+                                    let code = Self::upload_error_code(&err);
+                                    if let Some(msg_id) = scope
+                                        .reconcile_uncertain(t, c, row, part, digest)
+                                        .await?
+                                    {
+                                        Some(msg_id)
+                                    } else {
+                                        crate::diag::warn("upload", |b| {
+                                            use std::fmt::Write as _;
+                                            let _ = write!(
+                                                b,
+                                                "event=file_uncertain_skipped file={current_file} total={total} diag={code}"
+                                            );
+                                        });
+                                        None
+                                    }
+                                }
+                                Err(err) => {
+                                    let code = Self::upload_error_code(&err);
+                                    crate::diag::warn("upload", |b| {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(
+                                            b,
+                                            "event=file_failed_skipped file={current_file} total={total} diag={code}"
+                                        );
+                                    });
+                                    None
+                                }
+                            };
                             let outcome = if sent.is_none() {
                                 "skipped"
                             } else if scope.recovered() != before_part_recovered {

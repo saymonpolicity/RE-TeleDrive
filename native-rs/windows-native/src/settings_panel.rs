@@ -3629,13 +3629,30 @@ impl ScrollBands {
         (self.bounds.h as usize).div_ceil(self.height as usize)
     }
 
-    fn next(&self) -> Option<Rect> {
-        let y = self
-            .strips
-            .last()
-            .map_or(self.bounds.y, |(r, _)| bottom(*r));
-        let h = (bottom(self.bounds) - y).min(self.height);
-        (h > 0).then_some(Rect::new(self.bounds.x, y, self.bounds.w, h))
+    fn complete(&self) -> bool {
+        self.strips.len() == self.count()
+    }
+
+    fn next_near(&self, y: i32) -> Option<Rect> {
+        if self.complete() {
+            return None;
+        }
+        // At most 96 slots per generation. Prefer the visible strip and
+        // continue downward before wrapping to the off-screen prefix.
+        let count = self.count();
+        let first = (y.saturating_sub(self.bounds.y).max(0) / self.height) as usize;
+        (0..count)
+            .map(|step| (first.min(count - 1) + step) % count)
+            .map(|index| self.bounds.y + index as i32 * self.height)
+            .find(|row| !self.strips.iter().any(|(r, _)| r.y == *row))
+            .map(|row| {
+                Rect::new(
+                    self.bounds.x,
+                    row,
+                    self.bounds.w,
+                    (bottom(self.bounds) - row).min(self.height),
+                )
+            })
     }
 
     unsafe fn prime_one(
@@ -3644,8 +3661,9 @@ impl ScrollBands {
         items: &[Item],
         painter: &SettingsPainter<'_>,
         base: u32,
+        near: i32,
     ) -> bool {
-        let Some(r) = self.next() else {
+        let Some(r) = self.next_near(near) else {
             return true;
         };
         let mut count = 0;
@@ -3681,15 +3699,16 @@ impl ScrollBands {
         true
     }
 
+    fn visible<'a>(&'a self, source: Rect) -> impl Iterator<Item = (Rect, &'a Surface)> {
+        self.strips
+            .iter()
+            .filter_map(move |(r, pixels)| intersection(*r, source).map(|piece| (piece, pixels)))
+    }
+
+    /// Copy only known strips. The caller covers every gap before presenting.
     unsafe fn blit(&self, target: HDC, source: Rect, scroll: i32) -> bool {
-        if intersection(self.bounds, source) != Some(source) || self.next().is_some() {
-            return false;
-        }
-        self.strips.iter().all(|(bounds, raster)| {
-            let Some(src) = intersection(*bounds, source) else {
-                return true;
-            };
-            unsafe {
+        intersection(self.bounds, source) == Some(source)
+            && self.visible(source).all(|(src, raster)| unsafe {
                 BitBlt(
                     target,
                     src.x,
@@ -3701,8 +3720,50 @@ impl ScrollBands {
                     src.y,
                     SRCCOPY,
                 ) != 0
+            })
+    }
+
+    unsafe fn paint_visible_body(
+        &self,
+        target: HDC,
+        source: Rect,
+        scroll: i32,
+        painter: &SettingsPainter<'_>,
+    ) -> bool {
+        if !unsafe { self.blit(target, source, scroll) } {
+            return false;
+        }
+        // Bands never overlap and span the body's width. If there are any
+        // holes, draw the normal body once with all resident pixels excluded.
+        if self.visible(source).map(|(r, _)| r.h).sum::<i32>() == source.h {
+            return true;
+        }
+        let saved = unsafe { SaveDC(target) };
+        if saved == 0 {
+            return false;
+        }
+        let ok = unsafe {
+            let y = source.y - scroll;
+            let mut clip = IntersectClipRect(target, source.x, y, right(source), y + source.h);
+            for (r, _) in self.visible(source) {
+                if clip <= 1 {
+                    break;
+                }
+                clip = ExcludeClipRect(target, r.x, r.y - scroll, right(r), bottom(r) - scroll);
             }
-        })
+            if clip > 1 {
+                SetBkMode(target, TRANSPARENT as i32);
+                draw_items(
+                    target,
+                    &painter.layout.body_items,
+                    painter.layout.dpi,
+                    painter.palette,
+                    &painter.fonts,
+                );
+            }
+            clip != 0
+        };
+        unsafe { RestoreDC(target, saved) != 0 && ok }
     }
 }
 
@@ -3776,11 +3837,11 @@ impl ScrollRaster {
     }
 
     fn ready(&self) -> bool {
-        self.document.next().is_none()
+        self.document.complete()
             && self
                 .chrome
                 .as_ref()
-                .is_none_or(|(bands, _)| bands.next().is_none())
+                .is_none_or(|(bands, _)| bands.complete())
     }
 
     fn retire_one(&mut self) -> bool {
@@ -3793,19 +3854,30 @@ impl ScrollRaster {
     }
 
     unsafe fn prime_one(&mut self, reference: HDC, painter: &SettingsPainter<'_>) -> bool {
-        if self.document.next().is_some() {
+        if !self.document.complete() {
             return unsafe {
                 self.document.prime_one(
                     reference,
                     &self.document_items,
                     painter,
                     painter.palette.surface,
+                    painter
+                        .layout
+                        .viewport
+                        .y
+                        .saturating_add(painter.layout.scroll),
                 )
             };
         }
         if let Some((chrome, items)) = &mut self.chrome {
             return unsafe {
-                chrome.prime_one(reference, items, painter, painter.palette.background)
+                chrome.prime_one(
+                    reference,
+                    items,
+                    painter,
+                    painter.palette.background,
+                    chrome.bounds.y,
+                )
             };
         }
         true
@@ -3936,16 +4008,20 @@ impl SettingsRasterCache {
         ScrollWarmStep::More
     }
 
-    /// Read a completely warmed immutable bank or let the caller draw the
-    /// ordinary frame. No capture/rebuild/retirement work is done here;
-    /// cold and partially warmed gestures never pay rasterization on paint.
+    /// Valid resident strips may be used before the whole bank is ready.
+    /// No cache allocation, construction or retirement in an active paint;
+    /// the ordinary renderer covers whatever the current bank does not.
     pub(crate) unsafe fn paint_scroll(
         &mut self,
         target: HDC,
         painter: &SettingsPainter<'_>,
         monitor: usize,
     ) -> bool {
-        let Some(raster) = self.scroll.as_ref().filter(|bank| bank.ready()) else {
+        let Some(raster) = self
+            .scroll
+            .as_ref()
+            .filter(|bank| !bank.document.strips.is_empty())
+        else {
             return false;
         };
         if target.is_null() || unsafe { GetObjectType(target) } != OBJ_MEMDC as u32 {
@@ -3964,14 +4040,19 @@ impl SettingsRasterCache {
         let Some(source_y) = dst.y.checked_add(l.scroll) else {
             return false;
         };
+        let source = Rect::new(dst.x, source_y, dst.w, dst.h);
+        if raster.document.visible(source).next().is_none() {
+            return false;
+        }
         let backdrop = match raster.chrome.as_ref() {
-            Some((chrome, _)) => unsafe { chrome.blit(target, l.client, 0) },
-            None => unsafe { painter.draw(target, PanelPaint::ScrollBackdrop) },
+            Some((chrome, _)) if chrome.complete() => unsafe { chrome.blit(target, l.client, 0) },
+            _ => unsafe { painter.draw(target, PanelPaint::ScrollBackdrop) },
         };
         let composed = backdrop
             && unsafe {
-                let source = Rect::new(dst.x, source_y, dst.w, dst.h);
-                raster.document.blit(target, source, l.scroll)
+                raster
+                    .document
+                    .paint_visible_body(target, source, l.scroll, painter)
                     && painter.draw(target, PanelPaint::ScrollOverlays)
             };
         if !composed {
@@ -4674,7 +4755,15 @@ mod tests {
                                 ScrollWarmStep::More
                             );
                             assert_eq!(count(&cache), 1);
-                            assert!(!cache.paint_scroll(cached.dc, &p, 1));
+                            assert!(cache.paint_scroll(cached.dc, &p, 1));
+                            assert!(p.draw_complete(ordinary.dc));
+                            let partial = exact_test_bitmap(cached.dc, client);
+                            let direct = exact_test_bitmap(ordinary.dc, client);
+                            assert_eq!(
+                                partial.iter().zip(direct).position(|(a, b)| *a != b),
+                                None,
+                                "one-band frame/uncached holes must match at {dpi} DPI"
+                            );
                             assert_eq!(count(&cache), 1, "active paint advanced partial warming");
                         }
                     }
@@ -4829,9 +4918,9 @@ mod tests {
             unsafe {
                 for index in 0..3 {
                     assert_eq!(strips.strips.len(), index);
-                    assert!(strips.prime_one(warmed.dc, &items, &painter, p.surface));
+                    assert!(strips.prime_one(warmed.dc, &items, &painter, p.surface, frame.y));
                 }
-                assert!(strips.next().is_none());
+                assert!(strips.complete());
                 for shift in [0, 11, 33] {
                     let source = Rect::new(0, shift, frame.w, frame.h - shift);
                     assert!(fill(warmed.dc, frame, p.surface));

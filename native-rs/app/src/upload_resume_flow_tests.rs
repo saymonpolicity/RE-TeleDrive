@@ -32,6 +32,8 @@ struct NetworkLog {
     documents: HashMap<i32, FakeDocument>,
     send: Vec<(String, Vec<u8>)>,
     verify: Vec<i32>,
+    verify_batch_calls: usize,
+    verify_batch_outcomes: VecDeque<Attempt>,
     compare: Vec<i32>,
     outcomes: VecDeque<Attempt>,
     read_wait: bool,
@@ -105,6 +107,38 @@ impl Documents for FakeNetwork {
         let mut log = self.log.lock().unwrap();
         log.verify.push(id);
         Ok(Self::proof(&Self::eligible(&log, account, id, name, size)?))
+    }
+
+    async fn verify_batch(
+        &self,
+        account: i64,
+        items: &[re_teledrive_telegram::DocumentVerifyRequest<'_>],
+    ) -> Result<Vec<Result<OrdinaryDocumentId, E>>, E> {
+        let mut log = self.log.lock().unwrap();
+        log.verify_batch_calls += 1;
+        if let Some(Attempt::TransientIo) = log.verify_batch_outcomes.pop_front() {
+            return Err(TelegramError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "synthetic batch reset",
+            ))
+            .into());
+        }
+        if log.read_wait {
+            return Err(LocalFolderImportError::Wait { seconds: 17 }.into());
+        }
+        Ok(items
+            .iter()
+            .map(|item| {
+                Self::eligible(
+                    &log,
+                    account,
+                    item.message_id,
+                    item.expected_name.unwrap_or(""),
+                    item.expected_size,
+                )
+                .map(|doc| Self::proof(&doc))
+            })
+            .collect())
     }
 
     async fn compare(
@@ -578,6 +612,80 @@ async fn proof_reads_preserve_server_wait_and_verified_receipt() {
         Some(LocalFolderImportError::Wait { seconds: 17 })
     ));
     assert!(net.log.lock().unwrap().send.is_empty());
+}
+
+#[tokio::test]
+async fn batched_duplicate_verification_chunks_rpcs_isolates_tampered_and_falls_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("profile");
+    crate::storage::session_dir(&profile).unwrap();
+    let net = FakeNetwork::default();
+    net.log
+        .lock()
+        .unwrap()
+        .verify_batch_outcomes
+        .push_back(Attempt::TransientIo);
+
+    let mut hashed = Vec::new();
+    {
+        let mut s = open(&profile, HashMap::new(), false);
+        for i in 0..120usize {
+            let name = format!("f{i:03}.bin");
+            let payload = format!("payload-{i:03}");
+            let bytes = payload.as_bytes();
+            let src = tmp.path().join(&name);
+            fs::write(&src, bytes).unwrap();
+            let mut r = row(&name, bytes.len() as u64);
+            r.set("id", format!("id-{i:03}"));
+            let h = digest(bytes);
+            let p = part(0, 1, 0, bytes.len() as u64);
+            let msg_id = s.deliver_with(&net, &r, &src, p, h).await.unwrap().unwrap();
+            r.set("messageId", msg_id);
+            if i == 7 {
+                // Tamper with one document's remote identity.
+                net.log
+                    .lock()
+                    .unwrap()
+                    .documents
+                    .get_mut(&msg_id)
+                    .unwrap()
+                    .document_id += 99;
+            }
+            hashed.push((r, Ok(h)));
+        }
+    }
+
+    // Add one un-receipted existing file that must fall back to full download compare.
+    let fb_bytes = b"fallback-content";
+    let fb_id = 900;
+    net.existing(fb_id, "fallback.bin", fb_bytes, false);
+    let mut fb_row = row("fallback.bin", fb_bytes.len() as u64);
+    fb_row.set("id", "id-fallback");
+    fb_row.set("messageId", fb_id);
+    hashed.push((fb_row, Ok(digest(fb_bytes))));
+
+    let s = open(&profile, HashMap::new(), false);
+    let mut pauses = 0usize;
+    let mut on_pause = async |pause: RetryPause, _checked: usize| {
+        assert!(matches!(pause, RetryPause::Transient { .. }));
+        pauses += 1;
+    };
+    let summary = s
+        .verify_hashed_batch(&net, hashed, 0, 121, &mut on_pause)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.duplicates, 120); // 119 trusted + 1 fallback
+    assert_eq!(summary.batched, 119);
+    assert_eq!(summary.downloaded, 1);
+    assert_eq!(summary.unverified, 1); // tampered item #7 isolated
+    assert_eq!(summary.conflicts, 0);
+    assert_eq!(pauses, 1);
+
+    let log = net.log.lock().unwrap();
+    // 1 transient failure + 1 retry for first chunk (100 items) + 1 call for remaining 20 items = 3 calls.
+    assert_eq!(log.verify_batch_calls, 3);
+    assert_eq!(log.compare, vec![fb_id]);
 }
 
 #[path = "checkpoint_flow.rs"]

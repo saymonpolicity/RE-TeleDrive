@@ -1426,6 +1426,9 @@ async fn run_actor(
             _ => None,
         };
         let opens_settings = matches!(action, Action::Navigate(Scope::Settings));
+        let upload_rows_before =
+            (transfer == Some(TransferNotice::Uploaded)).then(|| session.files().len());
+        let mut upload_notice = false;
         if io {
             progress(
                 out,
@@ -1451,22 +1454,51 @@ async fn run_actor(
                             .map(|_| String::new())
                             .map_err(|issue| native_write.notice(&mut m.frame, issue))
                     }
-                    other => io_action(other, &mut session, &mut m, &profile, out).await,
+                    other => {
+                        io_action(
+                            other,
+                            &mut session,
+                            &mut m,
+                            &profile,
+                            out,
+                            &mut upload_notice,
+                        )
+                        .await
+                    }
                 };
                 if refresh {
                     sync.ran(tokio::time::Instant::now(), result.is_ok());
                 }
-                if let Some(notice) = transfer.filter(|_| result.is_ok()) {
+                let new_upload_rows =
+                    upload_rows_before.is_none_or(|before| session.files().len() > before);
+                if let Some(notice) = transfer.filter(|notice| {
+                    result.is_ok()
+                        && (*notice != TransferNotice::Uploaded || new_upload_rows && upload_notice)
+                }) {
                     let next = m
                         .frame
                         .transfer_notice
                         .map_or(1, |(seq, _)| seq.saturating_add(1));
                     m.frame.transfer_notice = Some((next, notice));
                 }
+                let outcome = result.unwrap_or_else(|e| e);
                 if let Err(e) = state(&mut session, &mut m).await {
-                    m.frame.status = e;
+                    // Refresh is a distinct operation: do not erase transfer counts or
+                    // present an unconfirmed import as wholly unsuccessful.
+                    if upload_rows_before.is_some() {
+                        m.frame.catalog_loaded = false;
+                        m.frame.status = format!(
+                            "{outcome}. {}",
+                            m.frame.language.text(
+                                "Could not refresh the catalog; check it before retrying.",
+                                "Не удалось обновить каталог; проверьте его перед повтором."
+                            )
+                        );
+                    } else {
+                        m.frame.status = e;
+                    }
                 } else {
-                    m.frame.status = result.unwrap_or_else(|e| e);
+                    m.frame.status = outcome;
                 }
                 m.project_folders(session.files());
                 quick_catalog.invalidate();
@@ -2117,12 +2149,178 @@ async fn auth(session: &mut Session, m: &mut Model, q: Value) -> Result<String, 
     }
     Ok(ready_text(m))
 }
+#[derive(Default)]
+struct UploadCounts {
+    uploaded: usize,
+    recovered: usize,
+    empty: usize,
+    duplicates: usize,
+    conflicts: usize,
+    unverified: usize,
+}
+impl UploadCounts {
+    fn observe(&mut self, value: &Value) -> bool {
+        let recovered = value["recovered"].as_bool() == Some(true);
+        let duplicate = value["duplicate"].as_bool() == Some(true);
+        let conflict = value["conflict"].as_bool() == Some(true);
+        let unverified = value["unverified"].as_bool() == Some(true);
+        let id = value["id"].as_str().is_some_and(|id| !id.is_empty());
+        let outcomes = [duplicate, conflict, unverified, id]
+            .into_iter()
+            .filter(|v| *v)
+            .count();
+        let accepted =
+            value["ok"].as_bool() == Some(true) || value["ok"].is_null() && id && !recovered;
+        if outcomes != 1 || !accepted || recovered && !id {
+            self.unverified += 1;
+            return false;
+        }
+        if duplicate {
+            self.duplicates += 1
+        } else if conflict {
+            self.conflicts += 1
+        } else if unverified {
+            self.unverified += 1
+        } else if recovered {
+            self.recovered += 1
+        } else {
+            self.uploaded += 1
+        }
+        true
+    }
+    fn status(&self, l: Language) -> String {
+        let mut result = format!(
+            "{} {}",
+            l.text("Files uploaded:", "Файлов загружено:"),
+            self.uploaded
+        );
+        for (number, en, ru) in [
+            (
+                self.recovered,
+                "Recovered without re-upload:",
+                "Восстановлено без повторной отправки:",
+            ),
+            (
+                self.duplicates,
+                "Duplicates skipped:",
+                "Дубликатов пропущено:",
+            ),
+            (
+                self.conflicts,
+                "Conflicts (not replaced):",
+                "Конфликтов (без замены):",
+            ),
+            (self.unverified, "Could not verify:", "Не подтверждено:"),
+            (self.empty, "Empty files skipped:", "Пропущено пустых:"),
+        ] {
+            if number > 0 {
+                result.push_str(&format!(". {} {number}", l.text(en, ru)));
+            }
+        }
+        result
+    }
+    fn needs_attention(&self) -> bool {
+        self.conflicts > 0 || self.unverified > 0
+    }
+}
+
+/// Only a confirmed import/reimport changes view filters. Keep the selected
+/// parent, current scope, sort, and application preferences. Existing reused
+/// folders can have old dates, so selecting All must cover the date as well.
+fn reveal_upload(m: &mut Model, status: &mut String) {
+    if m.frame.category.is_some()
+        || !matches!(m.frame.filters.date, cat::DateRange::All)
+        || !matches!(m.frame.filters.size, cat::SizeRange::All)
+    {
+        m.frame.category = None;
+        m.frame.filters = cat::SearchFilters::default();
+        m.clear_selection();
+        status.push_str(m.frame.language.text(
+            ". Filters reset to All to show the imported items.",
+            ". Фильтры сброшены на «Все», чтобы показать импортированные элементы.",
+        ));
+    }
+}
+
+fn upload_error(m: &mut Model, err: &(dyn std::error::Error + 'static)) -> String {
+    let l = m.frame.language;
+    match err.downcast_ref::<LocalFolderImportError>() {
+        Some(LocalFolderImportError::DestinationConflict) => l
+            .text(
+                "The destination is occupied or incompatible. Existing items were not replaced.",
+                "Место назначения занято или несовместимо. Существующие элементы не заменены.",
+            )
+            .into(),
+        Some(LocalFolderImportError::CatalogCapacity) => l
+            .text(
+                "Not enough room in the channel history this client can safely verify.",
+                "Загрузка превысит доступный для проверки размер истории канала.",
+            )
+            .into(),
+        Some(LocalFolderImportError::LocalCatalogCapacity) => l
+            .text(
+                "The local catalog would exceed 128 MiB.",
+                "Локальный каталог превысит 128 МиБ.",
+            )
+            .into(),
+        Some(LocalFolderImportError::RemoteFileLimit) => l
+            .text(
+                "The selected file exceeds this client's segment limit.",
+                "Выбранный файл превышает предел количества частей приложения.",
+            )
+            .into(),
+        Some(LocalFolderImportError::RemoteUnverified) => {
+            m.frame.catalog_loaded = false;
+            l.text("Some documents may already be in Telegram. Check the channel and refresh before retrying.",
+                "Часть документов уже может быть в Telegram. Проверьте канал и обновите диск перед повтором.").into()
+        }
+        Some(LocalFolderImportError::PublicationUnverified) => {
+            m.frame.catalog_loaded = false;
+            l.text("Could not confirm the catalog update. Reopen the Drive before retrying.",
+                "Не удалось подтвердить обновление каталога. Перезапустите приложение перед повторной попыткой.").into()
+        }
+        Some(LocalFolderImportError::Wait { seconds }) => format!(
+            "{} {seconds} {}",
+            l.text("Telegram requested a wait of", "Telegram требует подождать"),
+            l.text("seconds before trying again.", "сек. перед повтором.")
+        ),
+        Some(LocalFolderImportError::Partial {
+            files,
+            folders,
+            reason,
+            ..
+        }) => {
+            // Only the known typed cause is displayed, in the current language.
+            let text = upload_error(m, reason.as_ref());
+            format!(
+                "{} {files}. {} {folders}. {}: {text}",
+                l.text("Confirmed files:", "Подтверждено файлов:"),
+                l.text("Confirmed folders:", "Подтверждено папок:"),
+                l.text("Import incomplete", "Импорт не завершён")
+            )
+        }
+        Some(LocalFolderImportError::TransferNotSent) => l
+            .text(
+                "The current file was not sent. Earlier confirmed files were preserved.",
+                "Текущий файл не отправлен. Ранее подтверждённые файлы сохранены.",
+            )
+            .into(),
+        _ => l
+            .text(
+                "The operation could not be confirmed. Check the catalog before retrying.",
+                "Операцию не удалось подтвердить. Проверьте каталог перед повтором.",
+            )
+            .into(),
+    }
+}
+
 async fn io_action(
     action: Action,
     session: &mut Session,
     m: &mut Model,
     profile: &std::path::Path,
     out: &Shared,
+    upload_notice: &mut bool,
 ) -> Result<String, String> {
     let l = m.frame.language;
     match action {
@@ -2199,47 +2397,72 @@ async fn io_action(
         Action::Upload(paths) => {
             permits(m, "upload")?;
             if paths.is_empty() {
-                return Err("Choose at least one file to upload".into());
+                return Err(l
+                    .text(
+                        "Choose at least one file to upload",
+                        "Выберите хотя бы один файл для загрузки.",
+                    )
+                    .into());
             }
             let folder = folder_id(session.files(), m.frame.path())?;
             let total = paths.len();
-            let mut uploaded = 0;
-            let mut skipped = 0;
+            let mut counts = UploadCounts::default();
             for (i, path) in paths.iter().enumerate() {
                 progress(
                     out,
-                    format!("{} {}/{total}", l.text("Uploading", "Загрузка"), i + 1),
+                    format!(
+                        "{} {}/{total} · {}",
+                        l.text("Processing file", "Обработка файла"),
+                        i + 1,
+                        counts.status(l)
+                    ),
                 );
-                if let Err(err) = session.upload_path(path, folder.as_deref()).await {
-                    let reason = match err.downcast_ref::<LocalFolderImportError>() {
-                        Some(LocalFolderImportError::RemoteEmptyFile) => { skipped += 1; continue; }
-                        Some(LocalFolderImportError::CatalogCapacity) => l.text("Not enough room in the channel history this client can verify.", "Загрузка превысит доступный для проверки размер истории канала."),
-                        Some(LocalFolderImportError::RemoteFileLimit) => l.text("This file exceeds this client's 65,536-segment limit.", "Для этого файла требуется больше 65 536 частей, чем поддерживает приложение."),
-                        Some(LocalFolderImportError::RemoteUnverified) => {
-                            m.frame.catalog_loaded = false;
-                            l.text("Check the channel and refresh before retrying.", "Проверьте канал и обновите диск перед повтором.")
+                match session.upload_path(path, folder.as_deref()).await {
+                    Ok(value) => {
+                        if !counts.observe(&value) {
+                            let reason = l.text(
+                                "Unexpected result. Check the catalog before retrying.",
+                                "Неожиданный результат. Проверьте каталог перед повтором.",
+                            );
+                            return Err(format!("{}. {reason}", counts.status(l)));
                         }
-                        _ => l.text("The next upload could not be confirmed.", "Следующую загрузку не удалось подтвердить."),
-                    };
-                    return Err(format!(
-                        "{} {uploaded}/{total}. {} {skipped}. {reason}",
-                        l.text("Uploaded", "Загружено"),
-                        l.text("Empty files skipped:", "Пропущено пустых:")
-                    ));
+                    }
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<LocalFolderImportError>(),
+                            Some(LocalFolderImportError::RemoteEmptyFile)
+                        ) =>
+                    {
+                        counts.empty += 1
+                    }
+                    Err(err) => {
+                        let reason = upload_error(m, err.as_ref());
+                        let mut summary = counts.status(l);
+                        if counts.uploaded > 0 || counts.recovered > 0 {
+                            reveal_upload(m, &mut summary);
+                        }
+                        return Err(format!(
+                            "{summary}. {} {}/{}. {reason}",
+                            l.text("Stopped at file", "Остановлено на файле"),
+                            i + 1,
+                            total
+                        ));
+                    }
                 }
-                uploaded += 1;
             }
-            let mut summary = format!(
-                "{} {uploaded}",
-                l.text("Files uploaded:", "Файлов загружено:")
-            );
-            if skipped != 0 {
-                summary.push_str(&format!(
-                    ". {} {skipped}",
-                    l.text("Empty files skipped:", "Пропущено пустых:")
-                ));
+            let mut summary = counts.status(l);
+            if counts.uploaded > 0
+                || counts.recovered > 0
+                || counts.duplicates > 0 && !counts.needs_attention()
+            {
+                reveal_upload(m, &mut summary);
             }
-            Ok(summary)
+            *upload_notice = counts.uploaded > 0;
+            if counts.needs_attention() {
+                Err(summary)
+            } else {
+                Ok(summary)
+            }
         }
         Action::UploadFolder(source) => {
             if !m.frame.can_upload_folder() {
@@ -2351,52 +2574,41 @@ async fn io_action(
             let report = result.map_err(|err| {
                 #[cfg(test)]
                 eprintln!("synthetic folder transaction error: {err:?}");
-                match err.downcast_ref::<LocalFolderImportError>() {
-                    Some(LocalFolderImportError::DestinationConflict) => l.text(
-                        "The destination already has a folder or file with this name. Nothing was replaced.",
-                        "В месте назначения уже есть папка или файл с таким именем. Ничего не заменено.",
-                    ),
-                    Some(LocalFolderImportError::RemoteUnverified) => {
-                        m.frame.catalog_loaded = false;
-                        l.text(
-                            "Some documents may already be in Telegram. Check the channel and refresh before retrying.",
-                            "Часть документов уже может быть в Telegram. Проверьте канал и обновите диск перед повтором.",
-                        )
-                    }
-                    Some(LocalFolderImportError::LocalCatalogCapacity) => l.text(
-                        "The local catalog would exceed 128 MiB. Nothing was copied.",
-                        "Локальный каталог превысит 128 МиБ. Ничего не скопировано.",
-                    ),
-                    Some(LocalFolderImportError::CatalogCapacity) => l.text(
-                    "Not enough room in the channel history that this client can verify.",
-                    "Загрузка превысит доступный для проверки размер истории канала.",
-                ),
-                Some(LocalFolderImportError::RemoteFileLimit) => l.text(
-                        "This file exceeds this client’s 65,536-segment limit. Nothing was sent.",
-                        "Для файла требуется больше 65 536 частей, чем поддерживает приложение. Ничего не отправлено.",
-                    ),
-                    Some(LocalFolderImportError::PublicationUnverified) => l.text(
-                        "Could not confirm the catalog update. Reopen the Drive before retrying.",
-                        "Не удалось подтвердить обновление каталога. Перезапустите приложение перед повторной попыткой.",
-                    ),
-                    _ => l.text(
-                        "Could not copy the full folder. The source was not changed.",
-                        "Не удалось скопировать всю папку. Исходные файлы не изменены.",
-                    ),
-                }.to_owned()
+                upload_error(m, err.as_ref())
             })?;
-            let mut summary = match l {
-                Language::Russian => format!("Папок: {}, файлов: {}", report.folders, report.files),
-                _ => format!("Folders: {}, files: {}", report.folders, report.files),
+            let counts = UploadCounts {
+                uploaded: report.files.saturating_sub(report.recovered),
+                recovered: report.recovered,
+                duplicates: report.duplicates,
+                conflicts: report.conflicts,
+                unverified: report.unverified,
+                empty: report.skipped_empty,
             };
-            if report.skipped_empty > 0 {
+            let mut summary = format!(
+                "{}. {} {}",
+                counts.status(l),
+                l.text("Folders created:", "Папок создано:"),
+                report.folders
+            );
+            if report.reused_folders > 0 {
                 summary.push_str(&format!(
                     ". {} {}",
-                    l.text("Empty files skipped:", "Пропущено пустых:"),
-                    report.skipped_empty
+                    l.text("Folders reused:", "Папок использовано повторно:"),
+                    report.reused_folders
                 ));
             }
-            Ok(summary)
+            if report.files > 0
+                || report.folders > 0
+                || report.reused_folders > 0 && !counts.needs_attention()
+            {
+                reveal_upload(m, &mut summary);
+            }
+            *upload_notice = counts.uploaded > 0 || report.folders > 0 && report.recovered == 0;
+            if counts.needs_attention() {
+                Err(summary)
+            } else {
+                Ok(summary)
+            }
         }
         Action::DownloadSelection { ids, path } => {
             permits(m, "download")?;
@@ -2773,7 +2985,7 @@ mod tests {
             Action::ChangePhone { challenge: old },
         ] {
             assert_eq!(
-                io_action(stale, &mut session, &mut model, &profile, &out)
+                io_action(stale, &mut session, &mut model, &profile, &out, &mut false)
                     .await
                     .err()
                     .as_deref(),

@@ -1,0 +1,339 @@
+//! Integration of the real planner, file checkpoints, durable journal,
+//! delivery state machine and catalog publication, against only local fakes.
+use super::*;
+use native_folder::{LocalFolderEntry, LocalFolderTree, SelectedSource};
+use re_teledrive_catalog::IndexStore;
+use std::fs::File;
+
+const FILES: usize = 130;
+
+struct IndexFixture {
+    rows: Vec<cat::IndexMessage>,
+    next: i64,
+    reads: usize,
+    posts: usize,
+    anchors: usize,
+    pins: Vec<i64>,
+}
+
+impl IndexFixture {
+    fn empty() -> Self {
+        // Message IDs are disjoint from the fake document IDs. This fake
+        // exercises complete-index discovery and publication, not MTProto's
+        // network pagination or a real channel history.
+        let mut chunk = cat::IndexChunk::new(0, 1, Vec::new());
+        chunk.saved_at = Some(1);
+        chunk.chunk_msg_ids = Some(Vec::new());
+        Self {
+            rows: vec![cat::IndexMessage {
+                msg_id: 10_000,
+                edited_at: 1,
+                chunk,
+            }],
+            next: 10_000,
+            reads: 0,
+            posts: 0,
+            anchors: 0,
+            pins: Vec::new(),
+        }
+    }
+}
+
+impl cat::IndexStore for IndexFixture {
+    async fn read_index(&mut self) -> Result<Vec<cat::IndexMessage>, cat::CommitError> {
+        self.reads += 1;
+        Ok(self.rows.clone())
+    }
+    async fn post_index(&mut self, text: String) -> Result<i64, cat::CommitError> {
+        let chunk = cat::decode_chunk_strict(&text)?;
+        self.next += 1;
+        self.posts += 1;
+        self.anchors += usize::from(chunk.chunk_index == 0);
+        self.rows.push(cat::IndexMessage {
+            msg_id: self.next,
+            edited_at: chunk.saved_at.unwrap_or(1),
+            chunk,
+        });
+        Ok(self.next)
+    }
+    async fn pin_index(&mut self, id: i64) -> Result<(), cat::CommitError> {
+        assert!(
+            self.rows
+                .iter()
+                .any(|r| r.msg_id == id && r.chunk.chunk_index == 0)
+        );
+        self.pins.push(id);
+        Ok(())
+    }
+}
+
+fn selected_names(i: usize) -> Vec<String> {
+    const EXT: [&str; 6] = ["jpg", "mp4", "mp3", "pdf", "zip", "dat"];
+    vec![
+        if i % 2 == 0 { "A".into() } else { "B".into() },
+        format!("item-{i:03}.{}", EXT[i % EXT.len()]),
+    ]
+}
+fn selected_bytes(i: usize) -> Vec<u8> {
+    format!("fixture {i:03}").into_bytes()
+}
+fn select_all(sources: &Path) -> LocalFolderTree {
+    let mut entries = vec![
+        LocalFolderEntry::Directory {
+            components: vec!["B".into()],
+        },
+        LocalFolderEntry::Directory {
+            components: vec!["A".into()],
+        },
+    ];
+    for i in (0..FILES).rev() {
+        let path = sources.join(i.to_string());
+        let meta = fs::metadata(&path).unwrap();
+        entries.push(LocalFolderEntry::File {
+            components: selected_names(i),
+            expected_len: meta.len(),
+            source: SelectedSource::new(meta, move || File::open(path)),
+        });
+    }
+    LocalFolderTree {
+        root: "Checkpoint".into(),
+        entries,
+    }
+}
+
+fn flatten(snapshot: &[cat::IndexMessage]) -> Vec<cat::TeleFile> {
+    snapshot
+        .iter()
+        .flat_map(|r| r.chunk.files.iter().cloned())
+        .collect()
+}
+
+async fn publish(
+    indexes: &mut IndexFixture,
+    base: &mut Vec<cat::IndexMessage>,
+    state: &mut ContextState,
+    added: Vec<cat::TeleFile>,
+) {
+    assert!(!added.is_empty());
+    let mut next = flatten(base);
+    next.extend(added.iter().cloned());
+    let receipt = cat::commit_catalog(indexes, base, &next, 1).await.unwrap();
+    assert!(receipt.published_new);
+    state.committed(&added);
+    *base = receipt.snapshot;
+    assert_eq!(flatten(base), next);
+}
+
+#[tokio::test]
+async fn checkpointed_130_file_upload_restart_never_resends_accepted_documents() {
+    let (tmp, profile, _unused) = fixture(b"unused");
+    let sources = tmp.path().join("sources");
+    fs::create_dir(&sources).unwrap();
+    for i in 0..FILES {
+        fs::write(sources.join(i.to_string()), selected_bytes(i)).unwrap();
+    }
+    let channel = CHANNEL.to_string();
+    let mut attempts = vec![Attempt::Accept; 70];
+    attempts.push(Attempt::LostReply); // #71: seventh in second file checkpoint
+    let net = FakeNetwork::with_attempts(&attempts);
+    let mut indexes = IndexFixture::empty();
+    let mut snapshot = cat::current_write_snapshot(&indexes.rows).unwrap();
+
+    // Phase one: real planner, real grouping and real catalog commits.
+    let mut state = open(&profile, HashMap::new(), false);
+    let plan = native_folder::resume_plan(&[], None, select_all(&sources), 1, &channel).unwrap();
+    let (mut batch, report) = plan.stage_remote(&profile).await.unwrap();
+    assert_eq!(report.files, FILES);
+    assert_eq!(report.folders, 3);
+    batch.prepare(CHANNEL).unwrap();
+    let mut checkpoints = batch.checkpoints().unwrap().into_iter();
+    let dirs = checkpoints.next().unwrap();
+    assert_eq!(dirs.file_count(), 0);
+    assert_eq!(dirs.records.len(), 3);
+    let (added, skip) = dirs
+        .send_checked(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+            state.deliver_with(&net, r, p, part, d).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(skip, 0);
+    publish(&mut indexes, &mut snapshot, &mut state, added).await;
+
+    let first = checkpoints.next().unwrap();
+    assert_eq!(first.file_count(), 64);
+    let (added, skip) = first
+        .send_checked(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+            state.deliver_with(&net, r, p, part, d).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(added.len(), 64);
+    assert_eq!(skip, 0);
+    publish(&mut indexes, &mut snapshot, &mut state, added).await;
+
+    let second = checkpoints.next().unwrap();
+    assert_eq!(second.file_count(), 64);
+    let error = second
+        .send_checked(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+            state.deliver_with(&net, r, p, part, d).await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<LocalFolderImportError>(),
+        Some(&LocalFolderImportError::RemoteUnverified)
+    );
+    // The pending file was accepted remotely, yet none of this checkpoint
+    // could be published. Previously published rows remain the complete head.
+    assert_eq!(
+        flatten(&snapshot).iter().filter(|r| !r.is_dir()).count(),
+        64
+    );
+    let (unknown_id, unknown_name) = {
+        let log = net.log.lock().unwrap();
+        assert_eq!(log.send.len(), 71);
+        assert_eq!(log.documents.len(), 71);
+        let id = *log.documents.keys().max().unwrap();
+        (id, log.documents[&id].name.clone())
+    };
+    assert_eq!(indexes.anchors, 2);
+    drop(checkpoints);
+    drop(state);
+
+    // Phase two: rebuild from authoritative catalog and reconstructed
+    // unindexed document captions. The actual journal is reopened from disk.
+    let discovered = indexes.read_index().await.unwrap();
+    snapshot = cat::current_write_snapshot(&discovered).unwrap();
+    let current = flatten(&snapshot);
+    let referenced: HashSet<i32> = current
+        .iter()
+        .flat_map(|r| r.message_ids())
+        .map(|id| i32::try_from(id).unwrap())
+        .collect();
+    let mut orphan_map = HashMap::<String, Vec<Orphan>>::new();
+    {
+        let log = net.log.lock().unwrap();
+        for doc in log
+            .documents
+            .values()
+            .filter(|d| !referenced.contains(&d.id))
+        {
+            let idx = (0..FILES)
+                .find(|&i| selected_names(i)[1] == doc.name)
+                .unwrap();
+            let names = selected_names(idx);
+            let parent = format!("/Checkpoint/{}", names[0]);
+            let caption = format!("teledrive_file:{}", serde_json::json!({"folder":parent}));
+            let message = StorageMessage {
+                id: doc.id,
+                date_unix: 1,
+                text: caption,
+                file: Some(re_teledrive_telegram::RemoteFile {
+                    name: doc.name.clone(),
+                    size: doc.bytes.len() as u64,
+                    mime: None,
+                }),
+            };
+            let (key, orphan) = candidate(&message).unwrap();
+            assert!(orphan.exact_single);
+            orphan_map.entry(key).or_default().push(orphan);
+        }
+    }
+    assert_eq!(orphan_map.values().map(Vec::len).sum::<usize>(), 7);
+
+    let mut state = open(&profile, orphan_map, true);
+    state.referenced = referenced;
+    let mut plan =
+        native_folder::resume_plan(&current, None, select_all(&sources), 2, &channel).unwrap();
+    assert_eq!(plan.checks.len(), 64);
+    assert_eq!(plan.report.reused_folders, 3);
+    for check in std::mem::take(&mut plan.checks) {
+        let row = check.row.clone();
+        let digest = check.local_hash().await.unwrap();
+        assert!(
+            state
+                .compare_existing_with(&net, &row, digest)
+                .await
+                .unwrap()
+        );
+        plan.report.duplicates += 1;
+    }
+    assert_eq!(plan.report.duplicates, 64);
+    let (mut batch, report) = plan.stage_remote(&profile).await.unwrap();
+    assert_eq!(report.files, 66);
+    batch.prepare(CHANNEL).unwrap();
+    let mut skipped = 0;
+    let mut resumed_rows = 0;
+    for checkpoint in batch.checkpoints().unwrap() {
+        let (added, unknown) = checkpoint
+            .send_checked(native_folder::DOCUMENT_BYTES, async |r, p, part, d| {
+                state.deliver_with(&net, r, p, part, d).await
+            })
+            .await
+            .unwrap();
+        skipped += unknown;
+        resumed_rows += added.len();
+        if !added.is_empty() {
+            publish(&mut indexes, &mut snapshot, &mut state, added).await;
+        }
+    }
+    assert_eq!(skipped, 1);
+    assert_eq!(resumed_rows, 65);
+    assert_eq!(state.recovered, 6);
+    assert_eq!(state.conflicts, 0);
+
+    let final_history = indexes.read_index().await.unwrap();
+    let final_snapshot = cat::current_write_snapshot(&final_history).unwrap();
+    assert!(cat::same_snapshot(&snapshot, &final_snapshot));
+    let final_rows = flatten(&final_snapshot);
+    let actual: HashSet<_> = final_rows
+        .iter()
+        .filter(|r| !r.is_dir())
+        .map(cat::TeleFile::full_path)
+        .collect();
+    let expected: HashSet<_> = (0..FILES)
+        .filter(|&i| selected_names(i)[1] != unknown_name)
+        .map(|i| format!("/Checkpoint/{}", selected_names(i).join("/")))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 129);
+    assert_eq!(final_rows.iter().filter(|r| r.is_dir()).count(), 3);
+    assert!(
+        !final_rows
+            .iter()
+            .any(|r| r.message_ids().contains(&(unknown_id as u64)))
+    );
+    let log = net.log.lock().unwrap();
+    assert_eq!(log.send.len(), 130);
+    assert_eq!(log.documents.len(), 130);
+    assert_eq!(
+        log.send
+            .iter()
+            .map(|(n, _)| n)
+            .collect::<HashSet<_>>()
+            .len(),
+        130
+    );
+    assert_eq!(log.verify.len(), 70);
+    assert!(log.compare.is_empty());
+    // Four successful catalog publications; read counts are observed from the
+    // real commit API and include the two explicit discovery reads, not a
+    // claim about actual Telegram history pagination or RPC traffic.
+    assert_eq!(indexes.anchors, 4);
+    assert_eq!(indexes.pins.len(), indexes.anchors);
+    assert!(indexes.posts >= indexes.anchors);
+    assert!(indexes.reads >= indexes.anchors * 3 + 2);
+    println!(
+        "checkpoint fixture: files={}, successful prior receipt recoveries={}, original ACK unresolved={}, retransmitted documents={}, send attempts={}, document identity checks={}, comparison downloads={}, actual fake index history reads={}, actual index posts={}, catalog publications={}",
+        FILES,
+        state.recovered,
+        skipped,
+        log.send.len() - log.documents.len(),
+        log.send.len(),
+        log.verify.len(),
+        log.compare.len(),
+        indexes.reads,
+        indexes.posts,
+        indexes.anchors
+    );
+}

@@ -2,6 +2,7 @@
 //! Native callers supply capabilities (regular open handles) rather than ambient source paths.
 use crate::{E, storage};
 use re_teledrive_catalog as cat;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{File, Metadata},
@@ -85,17 +86,32 @@ pub struct LocalFolderImportReport {
     pub files: usize,
     /// The Telegram queue cannot send empty documents. Offline imports retain them.
     pub skipped_empty: usize,
+    pub duplicates: usize,
+    /// Newly cataloged files whose bytes were all already present and verified.
+    pub recovered: usize,
+    pub conflicts: usize,
+    pub unverified: usize,
+    pub reused_folders: usize,
     /// Exact file bytes copied; directories contribute no bytes.
     pub bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LocalFolderImportError {
     /// The destination already has the selected name or descendants.
     DestinationConflict,
     /// Telegram may have accepted files before the catalog was confirmed.
     RemoteUnverified,
+    TransferNotSent,
+    Wait {
+        seconds: u64,
+    },
+    Partial {
+        files: usize,
+        folders: usize,
+        reason: Box<LocalFolderImportError>,
+    },
     RemoteFileLimit,
     RemoteEmptyFile,
     CatalogCapacity,
@@ -106,6 +122,23 @@ pub enum LocalFolderImportError {
 impl std::fmt::Display for LocalFolderImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Wait { seconds } => {
+                return write!(
+                    f,
+                    "Telegram requested a wait of {seconds} seconds; no retry was sent"
+                );
+            }
+            Self::Partial {
+                files,
+                folders,
+                reason,
+            } => {
+                return write!(
+                    f,
+                    "Confirmed in the catalog: {files} files, {folders} folders. {reason}"
+                );
+            }
+            Self::TransferNotSent => "the document was not sent; the transfer stopped",
             Self::LocalCatalogCapacity => "the local catalog would exceed its stable storage limit",
             Self::CatalogCapacity => {
                 "the selected upload would exceed the safely verifiable channel history"
@@ -142,13 +175,51 @@ struct Payload {
 pub(crate) struct Plan {
     records: Vec<cat::TeleFile>,
     payloads: Vec<Payload>,
-    report: LocalFolderImportReport,
+    pub(crate) report: LocalFolderImportReport,
+    pub(crate) checks: Vec<ExistingCheck>,
+}
+pub(crate) struct ExistingCheck {
+    pub row: cat::TeleFile,
+    source: Payload,
+}
+impl ExistingCheck {
+    pub async fn local_hash(self) -> Result<[u8; 32], E> {
+        let payload = self.source;
+        let seen = payload.source.seen.clone();
+        let mut src = tokio::fs::File::from_std(
+            tokio::task::spawn_blocking(move || payload.source.open()).await??,
+        );
+        let before = src.metadata().await?;
+        source_unchanged(&seen, &before, payload.expected)?;
+        src.seek(SeekFrom::Start(0)).await?;
+        let mut reader = src.take(payload.expected.saturating_add(1));
+        let mut hash = Sha256::new();
+        let mut n = 0u64;
+        let mut buf = vec![0u8; COPY_BUFFER];
+        loop {
+            let k = reader.read(&mut buf).await?;
+            if k == 0 {
+                break;
+            }
+            n = n.checked_add(k as u64).ok_or("source grew")?;
+            hash.update(&buf[..k]);
+        }
+        if n != payload.expected {
+            return Err("source byte count changed".into());
+        }
+        source_unchanged(
+            &before,
+            &reader.into_inner().metadata().await?,
+            payload.expected,
+        )?;
+        Ok(hash.finalize().into())
+    }
 }
 
 /// Conservative portable key: two spellings which compare equal when
 /// uppercased cannot be added as separate Windows-facing names. Normalize
 /// again in case the uppercase mapping introduced a decomposed sequence.
-fn portable_path_key(path: &str) -> String {
+pub(crate) fn portable_path_key(path: &str) -> String {
     cat::normalize_path(&cat::normalize_path(path).to_uppercase())
 }
 
@@ -425,10 +496,154 @@ pub(crate) fn plan(
         records.push(record);
     }
     Ok(Plan {
+        checks: Vec::new(),
         records,
         payloads,
         report,
     })
+}
+
+/// Plan a new selection against only its validated destination ancestors, then reconcile
+/// exact paths against *all* rows, including otherwise-hidden catalog items.
+pub(crate) fn resume_plan(
+    files: &[cat::TeleFile],
+    target: Option<&str>,
+    tree: LocalFolderTree,
+    now: u64,
+    channel: &str,
+) -> Result<Plan, E> {
+    let dest = ordinary_destination(files, target)?;
+    let ancestors: Vec<_> = files
+        .iter()
+        .filter(|r| cat::within(&dest, &r.full_path()))
+        .cloned()
+        .collect();
+    if ancestors.iter().any(|r| !compatible(r, channel)) {
+        return Err(LocalFolderImportError::DestinationConflict.into());
+    }
+    let draft = plan(&ancestors, target, tree, now)?;
+    draft.reconcile(files, channel)
+}
+pub(crate) fn compatible(row: &cat::TeleFile, channel: &str) -> bool {
+    row.active()
+        && !row.is_backup()
+        && !row.is_encrypted()
+        && !row.flag("hidden")
+        && !row.flag("protected")
+        && !row.flag("noForwards")
+        && !row.flag("restricted")
+        && row.text("channelId") == channel
+        && valid_local_folder_component(row.name())
+        && [
+            "trashed",
+            "archived",
+            "hidden",
+            "protected",
+            "noForwards",
+            "restricted",
+        ]
+        .iter()
+        .all(|k| row.0.get(*k).is_none_or(serde_json::Value::is_boolean))
+        && row.0.get("enc").is_none_or(serde_json::Value::is_null)
+}
+impl Plan {
+    pub(crate) fn reconcile(mut self, files: &[cat::TeleFile], channel: &str) -> Result<Self, E> {
+        use std::collections::{HashMap, HashSet};
+        let mut index = HashMap::<String, Vec<&cat::TeleFile>>::new();
+        let mut parents = HashSet::<String>::new();
+        let mut catalog_ids = HashSet::new();
+        let mut repeated_ids = HashSet::new();
+        for f in files {
+            if !catalog_ids.insert(f.id()) {
+                repeated_ids.insert(f.id());
+            }
+            index
+                .entry(portable_path_key(&f.full_path()))
+                .or_default()
+                .push(f);
+            let mut p = portable_path_key(f.folder_path());
+            while p != "/" && !p.is_empty() {
+                if !parents.insert(p.clone()) {
+                    break;
+                }
+                let i = p.rfind('/').unwrap_or(0);
+                p.truncate(i);
+            }
+        }
+        let mut pending = self
+            .payloads
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect::<HashMap<_, _>>();
+        let mut kept = Vec::new();
+        let mut payloads = Vec::new();
+        let mut blocked = HashSet::new();
+        let total = self.records.len();
+        for (i, row) in self.records.into_iter().enumerate() {
+            let key = portable_path_key(&row.full_path());
+            let parent = portable_path_key(row.folder_path());
+            let matches = index.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            let mut payload = pending.remove(row.id());
+            let clash = blocked.contains(&parent)
+                || matches.len() > 1
+                || matches.first().is_some_and(|r| {
+                    !compatible(r, channel)
+                        || r.name() != row.name()
+                        || r.folder_path() != row.folder_path()
+                        || r.is_dir() != row.is_dir()
+                        || repeated_ids.contains(r.id())
+                })
+                || (matches.is_empty()
+                    && (parents.contains(&key) || catalog_ids.contains(row.id())));
+            if clash {
+                if row.is_dir() && i == 0 {
+                    return Err(LocalFolderImportError::DestinationConflict.into());
+                }
+                if row.is_dir() {
+                    blocked.insert(key);
+                    self.report.folders -= 1;
+                } else {
+                    self.report.files -= 1;
+                    self.report.bytes -= row.number("size");
+                }
+                self.report.conflicts += 1;
+                continue;
+            }
+            if let [existing] = matches {
+                if row.is_dir() {
+                    self.report.folders -= 1;
+                    self.report.reused_folders += 1;
+                } else {
+                    self.report.files -= 1;
+                    self.report.bytes -= row.number("size");
+                    if !existing.0.get("size").is_some_and(|v| v.is_u64()) {
+                        self.report.unverified += 1;
+                    } else if existing.number("size") != row.number("size") {
+                        self.report.conflicts += 1;
+                    } else {
+                        self.checks.push(ExistingCheck {
+                            row: (*existing).clone(),
+                            source: payload.take().ok_or("no source capability")?,
+                        });
+                    }
+                }
+                continue;
+            }
+            if let Some(p) = payload {
+                payloads.push(p);
+            }
+            kept.push(row);
+        }
+        if !pending.is_empty() || kept.len() > total {
+            return Err("invalid reconciliation".into());
+        }
+        self.records = kept;
+        self.payloads = payloads;
+        Ok(self)
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
 }
 
 pub(crate) struct StagedFolder {
@@ -456,7 +671,7 @@ fn ordinary_private_object_dir(path: &Path) -> Result<(), E> {
     }
     Ok(())
 }
-async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath), E> {
+async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath, [u8; 32]), E> {
     let staged = NamedTempFile::new_in(dir).map_err(|_| "cannot stage a private folder payload")?;
     let seen = payload.source.seen.clone();
     let mut source = tokio::fs::File::from_std(
@@ -472,7 +687,18 @@ async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath
             .reopen()
             .map_err(|_| "cannot reopen the private temporary payload")?,
     );
-    let bytes = tokio::io::copy_buf(&mut reader, &mut destination).await?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buf = vec![0u8; COPY_BUFFER];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        destination.write_all(&buf[..n]).await?;
+        bytes = bytes.checked_add(n as u64).ok_or("source size changed")?;
+    }
     if bytes != payload.expected {
         return Err("folder import source changed size while copying".into());
     }
@@ -480,7 +706,7 @@ async fn stage_payload(payload: Payload, dir: &Path) -> Result<(String, TempPath
     source_unchanged(&before, &after, payload.expected)?;
     destination.flush().await?;
     destination.sync_all().await?;
-    Ok((payload.id, staged.into_temp_path()))
+    Ok((payload.id, staged.into_temp_path(), hash.finalize().into()))
 }
 /// Only newly generated rows travel with the staged bytes. The existing
 /// snapshot is never passed to the sender for modification.
@@ -541,58 +767,127 @@ impl UploadBatch {
         Ok(())
     }
 
+    /// Folders first, then bounded independent catalog checkpoints. Rows stay paired
+    /// with the original selected capabilities; no source paths are reopened.
+    pub(crate) fn checkpoints(self) -> Result<Vec<Self>, E> {
+        const BATCH: usize = 64;
+        let (dirs, files): (Vec<_>, Vec<_>) = self.records.into_iter().partition(|r| r.is_dir());
+        let mut groups = Vec::new();
+        for (rows, with_files) in [(dirs, false), (files, true)] {
+            let mut group = Vec::new();
+            for row in rows {
+                group.push(row);
+                if group.len() == BATCH {
+                    groups.push((std::mem::take(&mut group), with_files));
+                }
+            }
+            if !group.is_empty() {
+                groups.push((group, with_files));
+            }
+        }
+        let mut payloads = self.payloads.into_iter();
+        let mut out = Vec::new();
+        for (records, with_files) in groups {
+            let selected = if with_files {
+                payloads.by_ref().take(records.len()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if with_files
+                && (selected.len() != records.len()
+                    || selected.iter().zip(&records).any(|(p, r)| p.id != r.id()))
+            {
+                return Err("invalid checkpoint selection".into());
+            }
+            out.push(Self {
+                records,
+                payloads: selected,
+                directory: self.directory.clone(),
+            });
+        }
+        if payloads.next().is_some() {
+            return Err("unpaired selected source".into());
+        }
+        Ok(out)
+    }
+    #[cfg(test)]
     pub(crate) async fn send(
         self,
         upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part) -> Result<i32, E>,
     ) -> Result<Vec<cat::TeleFile>, E> {
         self.send_with_size(DOCUMENT_BYTES, upload).await
     }
-
+    #[cfg(test)]
     async fn send_with_size(
-        mut self,
+        self,
         chunk: u64,
         mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part) -> Result<i32, E>,
     ) -> Result<Vec<cat::TeleFile>, E> {
-        let mut received = HashSet::new();
-        for (row, payload) in self
-            .records
-            .iter_mut()
-            .filter(|r| !r.is_dir())
-            .zip(self.payloads)
-        {
-            let bytes = row.number("size");
-            let count = segment_count(bytes, chunk)?;
-            let (_, file) = stage_payload(payload, &self.directory).await?;
-            let mut segments = Vec::new();
-            for index in 0..count {
-                let offset = index * chunk;
-                let size = (bytes - offset).min(chunk);
-                let id = upload(
-                    row,
-                    file.as_ref(),
-                    Part {
-                        index,
-                        count,
-                        offset,
-                        size,
-                    },
-                )
-                .await?;
-                if id <= 0 || !received.insert(id) {
-                    return Err("unconfirmed or duplicate Telegram message".into());
-                }
-                if index == 0 {
-                    row.set("messageId", id);
+        Ok(self
+            .send_checked(chunk, async |r, p, part, _| {
+                Ok(Some(upload(r, p, part).await?))
+            })
+            .await?
+            .0)
+    }
+    pub(crate) async fn send_checked(
+        self,
+        chunk: u64,
+        mut upload: impl AsyncFnMut(&cat::TeleFile, &Path, Part, [u8; 32]) -> Result<Option<i32>, E>,
+    ) -> Result<(Vec<cat::TeleFile>, usize), E> {
+        let mut seen = HashSet::new();
+        let mut kept = Vec::with_capacity(self.records.len());
+        let mut src = self.payloads.into_iter();
+        let mut skipped = 0;
+        'rows: for mut row in self.records {
+            if !row.is_dir() {
+                let p = src
+                    .next()
+                    .filter(|p| p.id == row.id())
+                    .ok_or("invalid payload order")?;
+                let bytes = row.number("size");
+                let count = segment_count(bytes, chunk)?;
+                let (_, file, digest) = stage_payload(p, &self.directory).await?;
+                let mut segments = Vec::new();
+                for index in 0..count {
+                    let offset = index * chunk;
+                    let size = (bytes - offset).min(chunk);
+                    let Some(id) = upload(
+                        &row,
+                        file.as_ref(),
+                        Part {
+                            index,
+                            count,
+                            offset,
+                            size,
+                        },
+                        digest,
+                    )
+                    .await?
+                    else {
+                        skipped += 1;
+                        continue 'rows;
+                    };
+                    if id <= 0 || !seen.insert(id) {
+                        return Err("unconfirmed or duplicate Telegram message".into());
+                    }
+                    if index == 0 {
+                        row.set("messageId", id);
+                    }
+                    if count > 1 {
+                        segments.push(serde_json::json!({"messageId":id,"size":size}));
+                    }
                 }
                 if count > 1 {
-                    segments.push(serde_json::json!({ "messageId": id, "size": size }));
+                    row.set("segments", segments);
                 }
             }
-            if count > 1 {
-                row.set("segments", segments);
-            }
+            kept.push(row);
         }
-        Ok(self.records)
+        if src.next().is_some() {
+            return Err("unexpected source".into());
+        }
+        Ok((kept, skipped))
     }
 }
 
@@ -658,6 +953,7 @@ impl Plan {
         let source = SelectedSource::from_file(file)?;
         observed_source(&source.seen, expected)?;
         Ok(Self {
+            checks: Vec::new(),
             payloads: vec![Payload {
                 id: row.id().to_owned(),
                 source,
@@ -727,7 +1023,7 @@ impl Plan {
             for payload in self.payloads {
                 staged.push(stage_payload(payload, &dir).await?);
             }
-            for (id, _) in &staged {
+            for (id, _, _) in &staged {
                 match std::fs::symlink_metadata(dir.join(id)) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Ok(_) => {
@@ -741,7 +1037,7 @@ impl Plan {
             // failure or external writer races these operations, do not unlink
             // previously published names: they may have been swapped, and there
             // is no portable atomic compare-identity-and-unlink operation.
-            for (id, file) in staged {
+            for (id, file, _) in staged {
                 file.persist_noclobber(dir.join(id)).map_err(|e| e.error)?;
             }
             #[cfg(unix)]
@@ -1048,6 +1344,11 @@ mod tests {
         assert_eq!(
             report,
             LocalFolderImportReport {
+                duplicates: 0,
+                recovered: 0,
+                conflicts: 0,
+                unverified: 0,
+                reused_folders: 0,
                 skipped_empty: 0,
                 folders: 4,
                 files: 2,
@@ -1108,6 +1409,11 @@ mod tests {
         assert_eq!(
             report,
             LocalFolderImportReport {
+                duplicates: 0,
+                recovered: 0,
+                conflicts: 0,
+                unverified: 0,
+                reused_folders: 0,
                 skipped_empty: 0,
                 folders: 1,
                 files: 0,
@@ -1337,3 +1643,7 @@ mod tests {
         assert_eq!(fs::read(original_path).unwrap(), b"replaced");
     }
 }
+
+#[cfg(test)]
+#[path = "native_folder_resume_tests.rs"]
+mod resume_tests;

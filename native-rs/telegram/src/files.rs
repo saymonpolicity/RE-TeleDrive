@@ -1,7 +1,7 @@
 use crate::{Error, Result, StorageChannel, Telegram};
 use grammers_client::{
-    InputMessage,
-    types::{Media, Message},
+    InputMessage, grammers_tl_types as tl,
+    types::{Media, Message, Peer, media::Document},
 };
 use re_teledrive_transfer::{Config, Control, PartError, async_download};
 use std::{ops::Range, path::Path};
@@ -27,6 +27,233 @@ impl RemoteFile {
         }
     }
 }
+/// Authoritative identity of an acknowledged Telegram document. A receipt
+/// from a send response is not a substitute for rechecking a live document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrdinaryDocumentId {
+    pub message_id: i32,
+    pub document_id: i64,
+    pub size: u64,
+}
+
+/// Outcome classification for a journaled attempt. Only the two first
+/// variants prove that no Telegram message was published by this attempt.
+#[derive(Debug)]
+pub enum UploadAttemptError {
+    NotSent(Error),
+    FloodWait(Duration),
+    Uncertain(Error),
+}
+fn known_wait(e: &grammers_client::InvocationError) -> Option<Duration> {
+    match e {
+        grammers_client::InvocationError::Rpc(r)
+            if r.code == 420
+                && matches!(
+                    r.name.as_str(),
+                    "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT"
+                ) =>
+        {
+            r.value
+                .map(|secs| Duration::from_secs(u64::from(secs.max(1))))
+        }
+        _ => None,
+    }
+}
+impl Error {
+    /// Server-proven retry duration, including this session's enforced cooldown.
+    /// Unknown transport failures and unqualified FLOOD responses remain errors.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::RetryAfter(d))) => {
+                Some(*d)
+            }
+            Error::Protocol(rpc) => known_wait(rpc),
+            Error::Io(io) => io
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<grammers_client::InvocationError>())
+                .and_then(known_wait),
+            _ => None,
+        }
+    }
+}
+impl UploadAttemptError {
+    fn before_send(e: Error) -> Self {
+        let retry = e.retry_after();
+        if let Some(d) = retry {
+            Self::FloodWait(d)
+        } else {
+            Self::NotSent(e)
+        }
+    }
+    fn after_send(e: grammers_client::InvocationError) -> Self {
+        if let Some(d) = known_wait(&e) {
+            Self::FloodWait(d)
+        } else {
+            Self::Uncertain(Error::Protocol(e))
+        }
+    }
+    fn into_error(self) -> Error {
+        match self {
+            Self::NotSent(e) | Self::Uncertain(e) => e,
+            Self::FloodWait(d) => Error::Transfer(re_teledrive_transfer::Error::Remote(
+                PartError::RetryAfter(d),
+            )),
+        }
+    }
+}
+impl std::fmt::Display for UploadAttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) => write!(f, "message was not sent: {e}"),
+            Self::FloodWait(d) => write!(
+                f,
+                "Telegram requested a wait of {d:?}; message was not sent"
+            ),
+            Self::Uncertain(e) => write!(f, "Telegram publication is uncertain: {e}"),
+        }
+    }
+}
+impl std::error::Error for UploadAttemptError {}
+
+#[derive(Clone, Copy)]
+struct Comparison<'a> {
+    account_id: i64,
+    message_id: i32,
+    expected_name: Option<&'a str>,
+    expected_size: u64,
+    expected_caption: Option<&'a str>,
+}
+fn comparison_channel(raw: &tl::types::Channel, channel_id: i64) -> bool {
+    raw.creator
+        && raw.broadcast
+        && !raw.left
+        && !raw.min
+        && !raw.megagroup
+        && !raw.gigagroup
+        && !raw.monoforum
+        && !raw.forum
+        && !raw.scam
+        && !raw.fake
+        && !raw.noforwards
+        && !raw.restricted
+        && raw.restriction_reason.is_none()
+        && raw.username.is_none()
+        && raw.usernames.as_ref().is_none_or(|names| {
+            names.iter().all(|n| match n {
+                tl::enums::Username::Username(value) => !value.active,
+            })
+        })
+        && grammers_session::defs::PeerId::from(tl::types::PeerChannel { channel_id: raw.id })
+            .bot_api_dialog_id()
+            == channel_id
+}
+fn comparison_raw(raw: &tl::types::Message) -> bool {
+    !raw.noforwards
+        && raw.ttl_period.is_none()
+        && raw.restriction_reason.is_none()
+        && raw.fwd_from.is_none()
+        && raw.saved_peer_id.is_none()
+        && raw.via_bot_id.is_none()
+        && raw.via_business_bot_id.is_none()
+        && raw.paid_message_stars.is_none()
+        && !raw.paid_suggested_post_stars
+        && !raw.paid_suggested_post_ton
+        && !raw.video_processing_pending
+}
+fn comparison_doc(raw: &tl::types::MessageMediaDocument, name: Option<&str>, size: u64) -> bool {
+    if raw.ttl_seconds.is_some() || raw.nopremium || raw.spoiler {
+        return false;
+    }
+    let Some(tl::enums::Document::Document(doc)) = raw.document.as_ref() else {
+        return false;
+    };
+    if doc.id == 0 || u64::try_from(doc.size).ok() != Some(size) {
+        return false;
+    }
+    let mut names = doc.attributes.iter().filter_map(|a| match a {
+        tl::enums::DocumentAttribute::Filename(f) => Some(f.file_name.as_str()),
+        _ => None,
+    });
+    let Some(actual) = names.next() else {
+        return false;
+    };
+    !actual.is_empty()
+        && !actual.contains(['/', '\\', '\0'])
+        && names.next().is_none()
+        && name.is_none_or(|wanted| wanted == actual)
+}
+// A candidate for recovery is bound to the exact caption bytes, not merely
+// the immutable document. An edit/move can change its logical source path
+// without changing the underlying document or message IDs.
+fn comparison_message(
+    raw: &tl::types::Message,
+    name: Option<&str>,
+    size: u64,
+    caption: Option<&str>,
+) -> Option<Document> {
+    let Some(tl::enums::MessageMedia::Document(doc)) = raw.media.as_ref() else {
+        return None;
+    };
+    if !comparison_raw(raw)
+        || !comparison_doc(doc, name, size)
+        || !caption.is_none_or(|expected| expected == raw.message)
+    {
+        return None;
+    }
+    Some(Document::from_raw_media(doc.clone()))
+}
+fn comparison_identity(
+    c: &StorageChannel,
+    m: &Message,
+    id: i32,
+    name: Option<&str>,
+    size: u64,
+    check_peer: bool,
+    caption: Option<&str>,
+) -> Result<(Document, OrdinaryDocumentId)> {
+    if !c.is_creator()
+        || !c.is_private_broadcast()
+        || id <= 0
+        || m.id() != id
+        || m.peer_id() != c.peer.id
+    {
+        return Err(Error::Invalid("unverified storage document"));
+    }
+    if check_peer {
+        let Ok(Peer::Channel(ch)) = m.peer() else {
+            return Err(Error::Invalid("unverified owned private channel"));
+        };
+        if !comparison_channel(&ch.raw, c.id) {
+            return Err(Error::Invalid("protected or unverified storage channel"));
+        }
+    }
+    let tl::enums::Message::Message(raw) = &m.raw else {
+        return Err(Error::Invalid("ordinary document required"));
+    };
+    let d = comparison_message(raw, name, size, caption).ok_or(Error::Invalid(
+        "protected or mismatched document or caption",
+    ))?;
+    let receipt = OrdinaryDocumentId {
+        message_id: id,
+        document_id: d.id(),
+        size,
+    };
+    Ok((d, receipt))
+}
+fn exact_same_document(a: &Document, b: &Document) -> bool {
+    match (&a.raw.document, &b.raw.document) {
+        (Some(tl::enums::Document::Document(a)), Some(tl::enums::Document::Document(b))) => {
+            a.id == b.id
+                && a.access_hash == b.access_hash
+                && a.size == b.size
+                && a.mime_type == b.mime_type
+                && a.date == b.date
+                && a.attributes == b.attributes
+        }
+        _ => false,
+    }
+}
+
 pub fn validate_range(size: u64, range: Option<Range<u64>>) -> Result<Range<u64>> {
     let r = range.unwrap_or(0..size);
     if r.start > r.end || r.end > size {
@@ -78,17 +305,65 @@ impl Telegram {
         mime: &str,
         caption: &str,
     ) -> Result<i32> {
+        Ok(self
+            .send_stream(c, source, size, name, mime, caption)
+            .await
+            .map_err(UploadAttemptError::into_error)?
+            .id())
+    }
+    /// Use the actual response to the single upload, never a later lookup, as
+    /// the journal receipt. If the server may have accepted an upload but the
+    /// response does not identify its document, return an error.
+    pub async fn upload_stream_with_receipt<R: AsyncRead + Unpin>(
+        &self,
+        c: &StorageChannel,
+        source: &mut R,
+        size: u64,
+        name: &str,
+        mime: &str,
+        caption: &str,
+    ) -> std::result::Result<OrdinaryDocumentId, UploadAttemptError> {
+        if !c.is_creator() || !c.is_private_broadcast() {
+            return Err(UploadAttemptError::NotSent(Error::Invalid(
+                "owned private channel required",
+            )));
+        }
+        let msg = self
+            .send_stream(c, source, size, name, mime, caption)
+            .await?;
+        let (_, receipt) =
+            comparison_identity(c, &msg, msg.id(), Some(name), size, false, Some(caption))
+                .map_err(UploadAttemptError::Uncertain)?;
+        Ok(receipt)
+    }
+    async fn send_stream<R: AsyncRead + Unpin>(
+        &self,
+        c: &StorageChannel,
+        source: &mut R,
+        size: u64,
+        name: &str,
+        mime: &str,
+        caption: &str,
+    ) -> std::result::Result<Message, UploadAttemptError> {
         if name.is_empty() || name.contains(['/', '\\', '\0']) {
-            return Err(Error::Invalid("provide a file basename, not a path"));
+            return Err(UploadAttemptError::NotSent(Error::Invalid(
+                "provide a file basename, not a path",
+            )));
         }
         if size > 4 * 1024 * 1024 * 1024 {
-            return Err(Error::Invalid("segment this file before uploading it"));
+            return Err(UploadAttemptError::NotSent(Error::Invalid(
+                "segment this file before uploading it",
+            )));
         }
-        let size = usize::try_from(size)
-            .map_err(|_| Error::Invalid("document is too large for platform"))?;
+        let size = usize::try_from(size).map_err(|_| {
+            UploadAttemptError::NotSent(Error::Invalid("document is too large for platform"))
+        })?;
         size.checked_add(512 * 1024 - 1)
-            .ok_or(Error::Invalid("upload too large for this platform"))?;
-        self.start_transfer()?;
+            .ok_or(UploadAttemptError::NotSent(Error::Invalid(
+                "upload too large for this platform",
+            )))?;
+        self.start_transfer()
+            .map_err(UploadAttemptError::before_send)?;
         let mut exact = source.take(size as u64);
         let upload = self
             .download_client
@@ -101,26 +376,28 @@ impl Telegram {
                 {
                     self.record_wait(rpc);
                 }
-                Error::Io(e)
+                UploadAttemptError::before_send(Error::Io(e))
             })?;
         if exact.limit() != 0 {
-            return Err(Error::Invalid("source file shortened during upload"));
+            return Err(UploadAttemptError::NotSent(Error::Invalid(
+                "source file shortened during upload",
+            )));
         }
         let msg = InputMessage::new()
             .text(caption)
             .mime_type(mime)
             .file(upload)
             .silent(true);
-        self.start_transfer()?;
+        self.start_transfer()
+            .map_err(UploadAttemptError::before_send)?;
         Ok(self
             .download_client
             .send_message(c.peer, msg)
             .await
             .map_err(|e| {
                 self.record_wait(&e);
-                Error::Protocol(e)
-            })?
-            .id())
+                UploadAttemptError::after_send(e)
+            })?)
     }
     pub async fn upload_file(
         &self,
@@ -137,6 +414,168 @@ impl Telegram {
         }
         self.upload_stream(c, &mut file, meta.len(), name, mime, caption)
             .await
+    }
+    async fn comparison_account(&self, c: &StorageChannel, account: i64) -> Result<()> {
+        self.start_transfer()?;
+        if account <= 0 || !c.is_creator() || !c.is_private_broadcast() {
+            return Err(Error::Invalid(
+                "same authorized account and owned private channel required",
+            ));
+        }
+        let users = self
+            .download_client
+            .invoke(&tl::functions::users::GetUsers {
+                id: vec![tl::enums::InputUser::UserSelf],
+            })
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                Error::Protocol(e)
+            })?;
+        if !matches!(users.as_slice(),[tl::enums::User::User(raw)] if raw.is_self&&!raw.bot&&!raw.deleted&&raw.id==account)
+        {
+            return Err(Error::Invalid("same authorized account required"));
+        }
+        Ok(())
+    }
+    async fn comparison_fetch(
+        &self,
+        c: &StorageChannel,
+        w: Comparison<'_>,
+    ) -> Result<(Document, OrdinaryDocumentId)> {
+        self.comparison_account(c, w.account_id).await?;
+        let mut rows = self
+            .download_client
+            .get_messages_by_id(c.peer, &[w.message_id])
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                Error::Protocol(e)
+            })?;
+        let [Some(msg)] = rows.as_mut_slice() else {
+            return Err(Error::Invalid("document not found"));
+        };
+        comparison_identity(
+            c,
+            msg,
+            w.message_id,
+            w.expected_name,
+            w.expected_size,
+            true,
+            w.expected_caption,
+        )
+    }
+    /// Lightweight read-only proof that the expected document is currently
+    /// present and eligible. Errors mean not comparable, not duplicate.
+    pub async fn verify_owned_document(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+    ) -> Result<OrdinaryDocumentId> {
+        let w = Comparison {
+            account_id,
+            message_id,
+            expected_name,
+            expected_size,
+            expected_caption: None,
+        };
+        Ok(self.comparison_fetch(c, w).await?.1)
+    }
+
+    /// Read-only proof for an unindexed ordinary recovery candidate. Bind
+    /// the current full caption as well as the ordinary document metadata.
+    pub async fn verify_with_caption(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+        caption: &str,
+    ) -> Result<OrdinaryDocumentId> {
+        let w = Comparison {
+            account_id,
+            message_id,
+            expected_name,
+            expected_size,
+            expected_caption: Some(caption),
+        };
+        Ok(self.comparison_fetch(c, w).await?.1)
+    }
+    /// Read an ordinary document for an authorized duplicate comparison.
+    /// Callers supply current account-bound manifest data, compare all bytes,
+    /// and only accept the result after a successful final identity check.
+    pub async fn download_for_comparison<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+        writer: &mut W,
+    ) -> Result<OrdinaryDocumentId> {
+        let w = Comparison {
+            account_id,
+            message_id,
+            expected_name,
+            expected_size,
+            expected_caption: None,
+        };
+        self.download_comparison(c, w, writer).await
+    }
+
+    /// Compare an unindexed candidate while requiring its exact caption at
+    /// every fetch, including file-reference renewal and final revalidation.
+    pub async fn compare_with_caption<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        account_id: i64,
+        message_id: i32,
+        expected_name: Option<&str>,
+        expected_size: u64,
+        caption: &str,
+        writer: &mut W,
+    ) -> Result<OrdinaryDocumentId> {
+        self.download_comparison(
+            c,
+            Comparison {
+                account_id,
+                message_id,
+                expected_name,
+                expected_size,
+                expected_caption: Some(caption),
+            },
+            writer,
+        )
+        .await
+    }
+
+    async fn download_comparison<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        w: Comparison<'_>,
+        writer: &mut W,
+    ) -> Result<OrdinaryDocumentId> {
+        // Use the same ordered, bounded transfer implementation as a normal
+        // download. For comparisons its strict reference policy is mandatory.
+        let (n, receipt) = self
+            .download_inner(
+                c,
+                w.message_id,
+                None,
+                writer,
+                &Config::default(),
+                &Control::default(),
+                Some(w),
+            )
+            .await?;
+        if n != w.expected_size {
+            return Err(Error::Invalid("short comparison"));
+        }
+        receipt.ok_or(Error::Invalid("comparison identity missing"))
     }
     /// Write exactly the half-open range, or the entire document. No shell, temporary file,
     /// externally supplied URL, or whole-file allocation. The caller owns cancellation and commit.
@@ -167,25 +606,46 @@ impl Telegram {
         cfg: &Config,
         control: &Control,
     ) -> Result<u64> {
+        self.download_inner(c, id, range, writer, cfg, control, None)
+            .await
+            .map(|r| r.0)
+    }
+
+    async fn download_inner<W: AsyncWrite + Unpin>(
+        &self,
+        c: &StorageChannel,
+        id: i32,
+        range: Option<Range<u64>>,
+        writer: &mut W,
+        cfg: &Config,
+        control: &Control,
+        comparison: Option<Comparison<'_>>,
+    ) -> Result<(u64, Option<OrdinaryDocumentId>)> {
         if control.is_cancelled() {
             return Err(Error::Transfer(re_teledrive_transfer::Error::Cancelled));
         }
         cfg.validate().map_err(Error::Transfer)?;
         self.start_transfer()?;
-        let msg = self
-            .download_client
-            .get_messages_by_id(c.peer, &[id])
-            .await
-            .map_err(|e| {
-                self.record_wait(&e);
-                Error::Protocol(e)
-            })?
-            .into_iter()
-            .flatten()
-            .next()
-            .ok_or(Error::Invalid("message not found"))?;
-        let Some(Media::Document(doc)) = msg.media() else {
-            return Err(Error::Invalid("message contains no document"));
+        let (doc, witness) = if let Some(w) = comparison {
+            let (doc, receipt) = self.comparison_fetch(c, w).await?;
+            (doc, Some(receipt))
+        } else {
+            let msg = self
+                .download_client
+                .get_messages_by_id(c.peer, &[id])
+                .await
+                .map_err(|e| {
+                    self.record_wait(&e);
+                    Error::Protocol(e)
+                })?
+                .into_iter()
+                .flatten()
+                .next()
+                .ok_or(Error::Invalid("message not found"))?;
+            let Some(Media::Document(doc)) = msg.media() else {
+                return Err(Error::Invalid("message contains no document"));
+            };
+            (doc, None)
         };
         let size =
             u64::try_from(doc.size()).map_err(|_| Error::Invalid("invalid document size"))?;
@@ -217,22 +677,44 @@ impl Telegram {
                         let updated = {
                             let mut lock = state.write().await;
                             if version == lock.0 {
-                                let fresh = client
-                                    .get_messages_by_id(c.peer, &[id])
-                                    .await
-                                    .map_err(|e| self.classify(e))?
-                                    .into_iter()
-                                    .flatten()
-                                    .next()
-                                    .and_then(|m| m.media());
-                                let Some(Media::Document(new)) = fresh else {
-                                    return Err(PartError::Fatal(
-                                        "source document is no longer available".into(),
-                                    ));
+                                let new = if let Some(w) = comparison {
+                                    let (fresh, receipt) =
+                                        self.comparison_fetch(c, w).await.map_err(|err| {
+                                            if let Some(wait)=err.retry_after(){
+                                                PartError::RetryAfter(wait)
+                                            } else {
+                                                PartError::Fatal("document comparison reference cannot be verified".into())
+                                            }
+                                        })?;
+                                    if Some(receipt) != witness
+                                        || !exact_same_document(&document, &fresh)
+                                    {
+                                        return Err(PartError::Fatal(
+                                            "comparison document changed".into(),
+                                        ));
+                                    }
+                                    fresh
+                                } else {
+                                    let fresh = client
+                                        .get_messages_by_id(c.peer, &[id])
+                                        .await
+                                        .map_err(|e| self.classify(e))?
+                                        .into_iter()
+                                        .flatten()
+                                        .next()
+                                        .and_then(|m| m.media());
+                                    let Some(Media::Document(new)) = fresh else {
+                                        return Err(PartError::Fatal(
+                                            "source document is no longer available".into(),
+                                        ));
+                                    };
+                                    if document.id() != new.id() || document.size() != new.size() {
+                                        return Err(PartError::Fatal(
+                                            "source document changed".into(),
+                                        ));
+                                    }
+                                    new
                                 };
-                                if document.id() != new.id() || document.size() != new.size() {
-                                    return Err(PartError::Fatal("source document changed".into()));
-                                }
                                 lock.1 = Arc::new(new);
                                 lock.0 += 1;
                             }
@@ -253,7 +735,14 @@ impl Telegram {
         )
         .await
         .map_err(Error::Transfer)?;
-        Ok(metrics.bytes)
+        if let Some(w) = comparison {
+            let (fresh, receipt) = self.comparison_fetch(c, w).await?;
+            let initial = state.read().await;
+            if Some(receipt) != witness || !exact_same_document(&initial.1, &fresh) {
+                return Err(Error::Invalid("comparison document changed after read"));
+            }
+        }
+        Ok((metrics.bytes, witness))
     }
 }
 
@@ -281,6 +770,309 @@ fn part_error(e: grammers_client::InvocationError) -> PartError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn channel_fixture() -> tl::types::Channel {
+        tl::types::Channel {
+            creator: true,
+            left: false,
+            broadcast: true,
+            verified: false,
+            megagroup: false,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            id: 42,
+            access_hash: Some(123),
+            title: "fixture".into(),
+            username: None,
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 0,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+        }
+    }
+    fn doc_fixture() -> tl::types::MessageMediaDocument {
+        tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(
+                tl::types::Document {
+                    id: 123,
+                    access_hash: 456,
+                    file_reference: vec![1],
+                    date: 17,
+                    mime_type: "application/octet-stream".into(),
+                    size: 3,
+                    thumbs: None,
+                    video_thumbs: None,
+                    dc_id: 2,
+                    attributes: vec![
+                        tl::types::DocumentAttributeFilename {
+                            file_name: "x.txt".into(),
+                        }
+                        .into(),
+                    ],
+                }
+                .into(),
+            ),
+            alt_documents: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        }
+    }
+    fn message_fixture() -> tl::types::Message {
+        tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: true,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id: 7,
+            from_id: None,
+            from_boosts_applied: None,
+            peer_id: tl::types::PeerChannel { channel_id: 42 }.into(),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            reply_to: None,
+            date: 0,
+            message: String::new(),
+            media: Some(doc_fixture().into()),
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+        }
+    }
+    #[test]
+    fn comparison_rejects_changed_private_channel_and_forbidden_flags() {
+        let c = channel_fixture();
+        let expected =
+            grammers_session::defs::PeerId::from(tl::types::PeerChannel { channel_id: 42 })
+                .bot_api_dialog_id();
+        assert!(comparison_channel(&c, expected));
+        assert!(!comparison_channel(&c, expected - 1));
+        for bad in [
+            tl::types::Channel {
+                creator: false,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                noforwards: true,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                left: true,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                min: true,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                restricted: true,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                megagroup: true,
+                ..c.clone()
+            },
+            tl::types::Channel {
+                username: Some("public".into()),
+                ..c.clone()
+            },
+        ] {
+            assert!(!comparison_channel(&bad, expected));
+        }
+        let m = message_fixture();
+        assert!(comparison_raw(&m));
+        for bad in [
+            tl::types::Message {
+                noforwards: true,
+                ..m.clone()
+            },
+            tl::types::Message {
+                ttl_period: Some(1),
+                ..m.clone()
+            },
+            tl::types::Message {
+                restriction_reason: Some(vec![]),
+                ..m.clone()
+            },
+            tl::types::Message {
+                paid_message_stars: Some(1),
+                ..m.clone()
+            },
+        ] {
+            assert!(!comparison_raw(&bad));
+        }
+    }
+    #[test]
+    fn comparison_rejects_bad_size_name_and_expiry_and_never_switches_document() {
+        let d = doc_fixture();
+        assert!(comparison_doc(&d, Some("x.txt"), 3));
+        assert!(!comparison_doc(&d, Some("other.txt"), 3));
+        assert!(!comparison_doc(&d, Some("x.txt"), 4));
+        assert!(!comparison_doc(
+            &tl::types::MessageMediaDocument {
+                ttl_seconds: Some(1),
+                ..d.clone()
+            },
+            Some("x.txt"),
+            3
+        ));
+        assert!(!comparison_doc(
+            &tl::types::MessageMediaDocument {
+                document: None,
+                ..d.clone()
+            },
+            Some("x.txt"),
+            3
+        ));
+        let original = Document::from_raw_media(d.clone());
+        let Some(tl::enums::Document::Document(mut raw)) = d.document.clone() else {
+            panic!()
+        };
+        raw.file_reference = vec![2];
+        let fresh = Document::from_raw_media(tl::types::MessageMediaDocument {
+            document: Some(raw.clone().into()),
+            ..d.clone()
+        });
+        assert!(exact_same_document(&original, &fresh));
+        raw.id += 1;
+        let replaced = Document::from_raw_media(tl::types::MessageMediaDocument {
+            document: Some(raw.into()),
+            ..d.clone()
+        });
+        assert!(!exact_same_document(&original, &replaced));
+    }
+    #[test]
+    fn unindexed_recovery_requires_exact_caption_even_for_identical_document() {
+        let old = "teledrive_file:{\"folder\":\"/before\"}";
+        let new = "teledrive_file:{\"folder\":\"/after\"}";
+        let mut original = message_fixture();
+        original.message = old.into();
+        let a = comparison_message(&original, Some("x.txt"), 3, Some(old)).unwrap();
+        let mut moved = original.clone();
+        moved.message = new.into();
+        let b = comparison_message(&moved, Some("x.txt"), 3, None).unwrap();
+        assert!(exact_same_document(&a, &b));
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(old)).is_none());
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(new)).is_some());
+        // Even a whitespace-only caption change is not the same recovery witness.
+        moved.message = format!("{old} ");
+        assert!(comparison_message(&moved, Some("x.txt"), 3, Some(old)).is_none());
+    }
+
+    #[test]
+    fn error_retry_after_exposes_server_wait_and_active_transfer_cooldown() {
+        assert_eq!(
+            Error::Protocol(rpc(420, "FLOOD_WAIT", Some(31))).retry_after(),
+            Some(Duration::from_secs(31))
+        );
+        assert_eq!(
+            Error::Io(std::io::Error::other(rpc(420, "FLOOD_WAIT", Some(37)))).retry_after(),
+            Some(Duration::from_secs(37))
+        );
+        assert_eq!(
+            Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::RetryAfter(
+                Duration::from_secs(10)
+            )))
+            .retry_after(),
+            Some(Duration::from_secs(10))
+        );
+        assert!(
+            Error::Protocol(rpc(420, "FLOOD_WAIT", None))
+                .retry_after()
+                .is_none()
+        );
+        assert!(
+            Error::Protocol(rpc(403, "CHANNEL_PRIVATE", None))
+                .retry_after()
+                .is_none()
+        );
+    }
+    #[test]
+    fn upload_attempt_marks_only_definite_rejections_as_retriable() {
+        assert!(
+            matches!(UploadAttemptError::after_send(rpc(420,"FLOOD_WAIT",Some(90))),UploadAttemptError::FloodWait(d) if d==Duration::from_secs(90))
+        );
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(420, "FLOOD_WAIT", None)),
+            UploadAttemptError::Uncertain(_)
+        ));
+        assert!(matches!(
+            UploadAttemptError::after_send(rpc(500, "INTERNAL", None)),
+            UploadAttemptError::Uncertain(_)
+        ));
+        assert!(matches!(
+            UploadAttemptError::before_send(Error::Invalid("staged file changed")),
+            UploadAttemptError::NotSent(_)
+        ));
+        assert!(
+            matches!(UploadAttemptError::before_send(Error::Transfer(re_teledrive_transfer::Error::Remote(PartError::RetryAfter(Duration::from_secs(37))))),UploadAttemptError::FloodWait(d) if d==Duration::from_secs(37))
+        );
+    }
     fn rpc(code: i32, name: &str, value: Option<u32>) -> grammers_client::InvocationError {
         grammers_client::InvocationError::Rpc(grammers_mtsender::RpcError {
             code,

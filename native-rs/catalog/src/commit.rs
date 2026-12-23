@@ -220,7 +220,8 @@ pub(crate) fn validate_write_chunk(c: &IndexChunk) -> Result<(), CommitError> {
     }
     Ok(())
 }
-fn same_snapshot(a: &[IndexMessage], b: &[IndexMessage]) -> bool {
+/// Compares the verified index identities and their exact contents, not read timestamps.
+pub fn same_snapshot(a: &[IndexMessage], b: &[IndexMessage]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)

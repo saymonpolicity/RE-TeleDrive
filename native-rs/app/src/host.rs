@@ -34,6 +34,10 @@ mod device_cloud;
 mod media;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "upload_receipts.rs"]
+mod upload_receipts;
+#[path = "upload_resume.rs"]
+mod upload_resume;
 pub(crate) fn timestamp() -> u64 {
     now()
 }
@@ -1088,7 +1092,7 @@ impl App {
         if self.live_requested && !self.can_native_upload() {
             return Err("remote upload unavailable".into());
         }
-        self.reload(false).await?;
+        self.reload(self.live_requested).await?;
         let name = source
             .file_name()
             .and_then(|n| n.to_str())
@@ -1103,13 +1107,8 @@ impl App {
             return Err("invalid source name".into());
         }
         let dir = native_folder::ordinary_destination(&self.files, folder_id)?;
-        if cat::under_backup(&dir)
-            || self
-                .files
-                .iter()
-                .any(|f| f.active() && f.folder_path() == dir && f.name() == name)
-        {
-            return Err("an item already has this name, or the folder is read-only".into());
+        if cat::under_backup(&dir) {
+            return Err("the folder is read-only".into());
         }
         let source = ordinary_native_file(source).await?;
         let before = source.metadata().await?;
@@ -1119,12 +1118,49 @@ impl App {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let row = native_folder::file_record(&dir, name, &id, expected, now());
-        let plan = native_folder::Plan::single(row, source.into_std().await)?;
+        let channel = self
+            .channel
+            .as_ref()
+            .map(|c| c.id.to_string())
+            .unwrap_or_else(|| "local".into());
+        if self
+            .files
+            .iter()
+            .filter(|r| cat::within(&dir, &r.full_path()))
+            .any(|r| !native_folder::compatible(r, &channel))
+        {
+            return Err(LocalFolderImportError::DestinationConflict.into());
+        }
+        let mut plan = native_folder::Plan::single(row, source.into_std().await)?
+            .reconcile(&self.files, &channel)?;
+        let mut scope = if self.live_requested {
+            Some(upload_resume::ContextState::open(self).await?)
+        } else {
+            None
+        };
+        self.verify_duplicate_candidates(&mut plan, scope.as_ref())
+            .await?;
+        if self.live_requested {
+            self.recheck_upload_catalog().await?;
+        }
+        if plan.is_empty() {
+            return Ok(json!({"ok":true,"duplicate":plan.report.duplicates==1,
+            "conflict":plan.report.conflicts!=0,"unverified":plan.report.unverified!=0,"size":expected}));
+        }
         // Use the identical preflight/queue for either picker; a large direct file
         // need not consume staging disk just to discover insufficient catalog room.
-        if self.live_requested {
+        if let Some(scope) = scope.as_mut() {
             let (batch, _) = plan.stage_remote(&self.profile).await?;
-            self.publish_upload(batch, |_, _, _, _| {}).await?;
+            let outcome = self.publish_upload(batch, scope, |_, _, _, _| {}).await?;
+            if outcome.recovered != 0 {
+                return Ok(json!({"ok":true,"recovered":true,"id":id,"size":expected}));
+            }
+            if outcome.conflicts != 0 {
+                return Ok(json!({"ok":true,"conflict":true,"size":expected}));
+            }
+            if outcome.unverified != 0 {
+                return Ok(json!({"ok":true,"unverified":true,"size":expected}));
+            }
         } else {
             plan.check_local_catalog(&self.files)?;
             let (rows, _) = plan.stage(&self.profile).await?.into_catalog_additions();
@@ -1153,30 +1189,47 @@ impl App {
         if !self.can_native_upload() || !self.native_write_allows("create_folder") {
             return Err("remote folder upload unavailable".into());
         }
-        let plan = native_folder::plan(&self.files, folder_id, tree, now())?;
-        let (batch, report) = plan.stage_remote(&self.profile).await?;
-        self.publish_upload(batch, progress).await?;
+        self.reload(true).await?;
+        if !self.can_native_upload() {
+            return Err("writable catalog must be verified".into());
+        }
+        let channel = self.channel.as_ref().ok_or("no channel")?.id.to_string();
+        let mut plan = native_folder::resume_plan(&self.files, folder_id, tree, now(), &channel)?;
+        let mut scope = upload_resume::ContextState::open(self).await?;
+        self.verify_duplicate_candidates(&mut plan, Some(&scope))
+            .await?;
+        self.recheck_upload_catalog().await?;
+        if plan.is_empty() {
+            return Ok(plan.report);
+        }
+        let (batch, mut report) = plan.stage_remote(&self.profile).await?;
+        let result = self.publish_upload(batch, &mut scope, progress).await?;
+        report.files = result.files;
+        report.folders = result.folders;
+        report.bytes = result.bytes;
+        report.recovered = result.recovered;
+        report.conflicts += result.conflicts;
+        report.unverified += result.unverified;
         Ok(report)
     }
-
-    async fn publish_upload(
-        &mut self,
-        mut batch: native_folder::UploadBatch,
-        mut progress: impl FnMut(usize, usize, u64, u64) + Send,
-    ) -> Result<(), E> {
-        let channel_id = self.channel.as_ref().ok_or("no channel")?.id;
-        let mut next = self.files.clone();
-        // Recheck account, owner, channel and encryption policy after staging.
+    async fn recheck_upload_catalog(&mut self) -> Result<(), E> {
+        let initial = self.snapshot.clone();
+        let files = self.files.clone();
         self.reload(true).await?;
-        if !self.can_native_upload() || self.files != next {
-            return Err("catalog changed during staging".into());
+        if !self.can_native_upload()
+            || !cat::same_snapshot(&self.snapshot, &initial)
+            || self.files != files
+        {
+            return Err("catalog or access changed, refresh before retrying".into());
         }
-        let t = self.telegram.as_ref().ok_or("not connected")?;
-        let channel = self.channel.as_ref().ok_or("no channel")?;
-        if channel.id != channel_id || !channel.is_creator() || !channel.is_private_broadcast() {
-            return Err("owned private channel required".into());
-        }
-        batch.prepare(channel_id)?;
+        Ok(())
+    }
+    async fn check_upload_capacity(
+        &self,
+        batch: &native_folder::UploadBatch,
+        scope: &upload_resume::ContextState,
+    ) -> Result<(), E> {
+        let mut next = self.files.clone();
         next.extend_from_slice(&batch.records);
         let planned = cat::prepare_commit(&self.snapshot, &next, now())?;
         let documents =
@@ -1185,16 +1238,16 @@ impl App {
                 .iter()
                 .filter(|r| !r.is_dir())
                 .try_fold(0usize, |sum, r| {
-                    sum.checked_add(r.segments().len())
+                    sum.checked_add(scope.new_document_budget(r))
                         .ok_or("too many documents")
                 })?;
+        let t = self.telegram.as_ref().ok_or("not connected")?;
+        let channel = self.channel.as_ref().ok_or("no channel")?;
         let head = t
             .history(channel, None, 1)
             .await?
             .first()
             .map_or(0, |m| m.id.max(0) as usize);
-        // IDs can have gaps; only use the high-water mark as a *safe* fast path.
-        // If needed, count actual history rather than rejecting a sparse channel.
         let reserve = documents
             .saturating_add(planned.chunks.len().saturating_mul(2))
             .saturating_add(2);
@@ -1207,58 +1260,124 @@ impl App {
                 return Err(LocalFolderImportError::CatalogCapacity.into());
             }
         }
-        let total_files = batch.file_count();
-        let mut current_file = 0usize;
-        next.truncate(self.files.len());
-
-        // Never publish a partial tree or delete a possibly accepted message.
-        // Recovery captions retain each parent path if publication fails.
-        self.loaded = false;
-        let added = batch
-            .send(async |row, path, part| {
-                use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                if part.index == 0 {
-                    current_file += 1;
-                }
-                progress(current_file, total_files, part.index + 1, part.count);
-                let (document, caption) = part.wire_labels(row);
-                let mut f = tokio::fs::File::open(path).await?;
-                f.seek(std::io::SeekFrom::Start(part.offset)).await?;
-                Ok(t.upload_stream(
-                    channel,
-                    &mut f.take(part.size),
-                    part.size,
-                    &document,
-                    row.mime(),
-                    &caption,
-                )
-                .await?)
-            })
-            .await
-            .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
-        // Reconfirm ownership and account even if a long queue outlived its initial check.
-        let confirmed = crate::commit::owned_native_channel(t, channel_id)
-            .await
-            .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
-        if let Some(binding) = self.native_write_binding
-            && t.account_identity()
-                .await
-                .map_err(|_| LocalFolderImportError::RemoteUnverified)?
-                .id
-                != binding.account_id
-        {
-            return Err(LocalFolderImportError::RemoteUnverified.into());
-        }
-        let channel = &confirmed;
-        next.extend(added);
-        self.snapshot = crate::commit::save(t, channel, &self.snapshot, &next)
-            .await
-            .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
-        self.files = next;
-        self.loaded = true;
         Ok(())
     }
-
+    async fn publish_upload(
+        &mut self,
+        mut batch: native_folder::UploadBatch,
+        scope: &mut upload_resume::ContextState,
+        mut progress: impl FnMut(usize, usize, u64, u64) + Send,
+    ) -> Result<LocalFolderImportReport, E> {
+        let id = self.channel.as_ref().ok_or("no channel")?.id;
+        batch.prepare(id)?;
+        let total = batch.file_count();
+        self.check_upload_capacity(&batch, scope).await?;
+        let mut completed = LocalFolderImportReport::default();
+        let mut attempted = 0usize;
+        for checkpoint in batch.checkpoints()? {
+            let result: Result<LocalFolderImportReport, E> = async {
+                self.recheck_upload_catalog().await?;
+                self.check_upload_capacity(&checkpoint, scope).await?;
+                let c = self
+                    .channel
+                    .as_ref()
+                    .filter(|c| c.id == id && c.is_creator() && c.is_private_broadcast())
+                    .ok_or("invalid upload binding")?;
+                let t = self.telegram.as_ref().ok_or("not connected")?;
+                if t.account_identity().await?.id != scope.account() {
+                    return Err(LocalFolderImportError::RemoteUnverified.into());
+                }
+                self.loaded = false;
+                let before = scope.recovered();
+                let before_conflicts = scope.conflicts();
+                let (added, skipped) = checkpoint
+                    .send_checked(
+                        native_folder::DOCUMENT_BYTES,
+                        async |row, path, part, digest| {
+                            if part.index == 0 {
+                                attempted += 1;
+                            }
+                            progress(attempted, total, part.index + 1, part.count);
+                            scope.deliver(t, c, row, path, part, digest).await
+                        },
+                    )
+                    .await?;
+                let mut counts = LocalFolderImportReport {
+                    unverified: skipped - (scope.conflicts() - before_conflicts),
+                    conflicts: scope.conflicts() - before_conflicts,
+                    recovered: scope.recovered() - before,
+                    ..Default::default()
+                };
+                if added.is_empty() {
+                    self.loaded = true;
+                    return Ok(counts);
+                }
+                let c = crate::commit::owned_native_channel(t, id)
+                    .await
+                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
+                if t.account_identity()
+                    .await
+                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?
+                    .id
+                    != scope.account()
+                {
+                    return Err(LocalFolderImportError::RemoteUnverified.into());
+                }
+                let mut next = self.files.clone();
+                for r in &added {
+                    if r.is_dir() {
+                        counts.folders += 1;
+                    } else {
+                        counts.files += 1;
+                        counts.bytes = counts
+                            .bytes
+                            .checked_add(r.number("size"))
+                            .ok_or("byte count overflow")?;
+                    }
+                }
+                next.extend_from_slice(&added);
+                self.snapshot = crate::commit::save(t, &c, &self.snapshot, &next)
+                    .await
+                    .map_err(|_| LocalFolderImportError::RemoteUnverified)?;
+                scope.committed(&added);
+                self.files = next;
+                self.loaded = true;
+                Ok(counts)
+            }
+            .await;
+            match result {
+                Ok(c) => {
+                    completed.files += c.files;
+                    completed.folders += c.folders;
+                    completed.unverified += c.unverified;
+                    completed.recovered += c.recovered;
+                    completed.conflicts += c.conflicts;
+                    completed.bytes = completed
+                        .bytes
+                        .checked_add(c.bytes)
+                        .ok_or("byte count overflow")?;
+                }
+                Err(e) => {
+                    if completed.files == 0 && completed.folders == 0 {
+                        return Err(e);
+                    }
+                    // Never expose source paths, channel names or raw transport text in a notice.
+                    let reason = Box::new(
+                        e.downcast_ref::<LocalFolderImportError>()
+                            .cloned()
+                            .unwrap_or(LocalFolderImportError::RemoteUnverified),
+                    );
+                    return Err(LocalFolderImportError::Partial {
+                        files: completed.files,
+                        folders: completed.folders,
+                        reason,
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(completed)
+    }
     pub(crate) async fn native_import_local_folder(
         &mut self,
         tree: LocalFolderTree,
@@ -1272,7 +1391,11 @@ impl App {
         {
             return Err("folder import is available only in the offline local drive".into());
         }
-        let plan = native_folder::plan(&self.files, folder_id, tree, now())?;
+        let mut plan = native_folder::resume_plan(&self.files, folder_id, tree, now(), "local")?;
+        self.verify_duplicate_candidates(&mut plan, None).await?;
+        if plan.is_empty() {
+            return Ok(plan.report);
+        }
         plan.check_local_catalog(&self.files)?;
         let stage = plan.stage(&self.profile).await?;
         let mut next = self.files.clone();

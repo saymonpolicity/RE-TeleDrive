@@ -147,7 +147,7 @@ pub struct Telegram {
     pub(crate) download_client: Client,
     pub(crate) transfer_cooldown: std::sync::Mutex<Option<std::time::Instant>>,
     pending: Mutex<Pending>,
-    session: Arc<SqliteSession>,
+    pub(crate) session: Arc<SqliteSession>,
     api_id: i32,
     pub(crate) create_guard: Mutex<CreationGate>,
 }
@@ -236,7 +236,11 @@ impl Telegram {
             .invoke(&tl::functions::users::GetUsers {
                 id: vec![tl::enums::InputUser::UserSelf],
             })
-            .await?;
+            .await
+            .map_err(|e| {
+                self.record_wait(&e);
+                e
+            })?;
         let [tl::enums::User::User(raw)] = res.as_slice() else {
             return Err(Error::Invalid("missing Telegram account identity"));
         };

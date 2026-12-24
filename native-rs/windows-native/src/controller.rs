@@ -719,20 +719,81 @@ impl Drop for Controller {
 
 async fn sync_catalog(session: &mut Session, m: &mut Model) -> Result<(), String> {
     m.frame.catalog_loaded = false;
+    if m.frame.mode.is_telegram() {
+        let started = std::time::Instant::now();
+        let outcome = session.sync_native_drive().await.map_err(|_| {
+            re_teledrive::diag::warn("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=sync_native_drive_err elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            });
+            "Could not read the complete catalog; no changes were made".to_owned()
+        })?;
+        m.frame.catalog_loaded = true;
+        storage_summary(session, m).await;
+        match outcome {
+            Ok(()) => {
+                let writable = session.native_write_enabled();
+                re_teledrive::diag::info("controller", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        b,
+                        "event=sync_native_drive_ok writable={writable} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                });
+                if writable {
+                    state(session, m).await?;
+                }
+            }
+            Err(issue) => {
+                // Verification is read-only. Failure must not hide a readable drive.
+                // The Create menu can retry and report the specific verification error.
+                re_teledrive::diag::warn("controller", |b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        b,
+                        "event=sync_native_drive_readonly issue={issue:?} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                });
+            }
+        }
+        return Ok(());
+    }
     session
         .command(json!({"action":"sync"}))
         .await
         .map_err(|_| "Could not read the complete catalog; no changes were made".to_owned())?;
     m.frame.catalog_loaded = true;
-    if m.frame.mode.is_telegram() {
-        storage_summary(session, m).await;
-        // Verification is read-only. Failure must not hide a readable drive.
-        // The Create menu can retry and report the specific verification error.
-        if !session.native_write_enabled() && verify_drive(session, &m.frame).await.is_ok() {
-            state(session, m).await?;
+    Ok(())
+}
+async fn sync_catalog_bounded(session: &mut Session, m: &mut Model) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(SYNC_CATALOG_TIMEOUT, sync_catalog(session, m)).await {
+        Ok(inner) => inner,
+        Err(_) => {
+            re_teledrive::diag::warn("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=sync_timeout elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            });
+            Err(m
+                .frame
+                .language
+                .text(
+                    "Catalog sync timed out. Retrying later.",
+                    "Синхронизация каталога не ответила вовремя. Повторим позже.",
+                )
+                .into())
         }
     }
-    Ok(())
 }
 async fn state(session: &mut Session, m: &mut Model) -> Result<(), String> {
     let v = session
@@ -1162,6 +1223,7 @@ async fn run_actor(
         let kind = if mode.is_telegram() { "telegram" } else { "offline" };
         let _ = write!(b, "event=actor_start mode={kind}");
     });
+    let boot_started = std::time::Instant::now();
     let (mut session, loaded_route) =
         match open_profile(&profile, mode, &mut stop, out, language).await {
             Some(Ok(opened)) => opened,
@@ -1176,12 +1238,22 @@ async fn run_actor(
                 return;
             }
         };
+    re_teledrive::diag::info("controller", |b| {
+        use std::fmt::Write as _;
+        let _ = write!(
+            b,
+            "event=boot_open_done elapsed_ms={}",
+            boot_started.elapsed().as_millis()
+        );
+    });
     m.frame.login_recovery = mode.is_telegram();
     let boot = async {
         state(&mut session, &mut m).await?;
         if m.frame.ready {
             if mode.is_telegram() {
-                sync_catalog(&mut session, &mut m).await?
+                login_proxy_state(&mut m.frame, loaded_route.clone());
+                publish(out, m.frame.clone(), false, 0);
+                sync_catalog_bounded(&mut session, &mut m).await?
             } else {
                 m.frame.catalog_loaded = true;
             }
@@ -1189,6 +1261,15 @@ async fn run_actor(
         Ok::<_, String>(())
     };
     let result = tokio::select! {biased;_=stop.changed()=>return,r=boot=>r};
+    re_teledrive::diag::info("controller", |b| {
+        use std::fmt::Write as _;
+        let ok = result.is_ok();
+        let _ = write!(
+            b,
+            "event=boot_done ok={ok} elapsed_ms={}",
+            boot_started.elapsed().as_millis()
+        );
+    });
     login_proxy_state(&mut m.frame, loaded_route);
     let mut backup = BackupRuntime::open(profile.clone()).await;
     m.frame.backup = backup.snapshot.clone();
@@ -1245,30 +1326,18 @@ async fn run_actor(
                     let result = tokio::select! {
                         biased;
                         _=stop.changed()=>break,
-                        r=tokio::time::timeout(SYNC_CATALOG_TIMEOUT, sync_catalog(&mut session, &mut m))=>match r {
-                            Ok(inner) => {
-                                match &inner {
-                                    Ok(()) => re_teledrive::diag::info("controller", |b| {
-                                        use std::fmt::Write as _;
-                                        let _ = write!(b, "event=sync_done elapsed_ms={}", sync_started.elapsed().as_millis());
-                                    }),
-                                    Err(_) => re_teledrive::diag::warn("controller", |b| {
-                                        use std::fmt::Write as _;
-                                        let _ = write!(b, "event=sync_err elapsed_ms={}", sync_started.elapsed().as_millis());
-                                    }),
-                                }
-                                inner
-                            }
-                            Err(_) => {
-                                re_teledrive::diag::warn("controller", |b| {
+                        inner=sync_catalog_bounded(&mut session, &mut m)=>{
+                            match &inner {
+                                Ok(()) => re_teledrive::diag::info("controller", |b| {
                                     use std::fmt::Write as _;
-                                    let _ = write!(b, "event=sync_timeout elapsed_ms={}", sync_started.elapsed().as_millis());
-                                });
-                                Err(m.frame.language.text(
-                                    "Catalog sync timed out. Retrying later.",
-                                    "Синхронизация каталога не ответила вовремя. Повторим позже.",
-                                ).into())
+                                    let _ = write!(b, "event=sync_done elapsed_ms={}", sync_started.elapsed().as_millis());
+                                }),
+                                Err(_) => re_teledrive::diag::warn("controller", |b| {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(b, "event=sync_err elapsed_ms={}", sync_started.elapsed().as_millis());
+                                }),
                             }
+                            inner
                         },
                     };
                     sync.ran(tokio::time::Instant::now(), result.is_ok());
@@ -1424,7 +1493,8 @@ async fn run_actor(
                 tokio::select! {biased; _=stop.changed()=>break, _=session.retry_native_login(|locked| select_login(locked, &mut route))=>{}}
                 let mut result = state(&mut session, &mut m).await;
                 if result.is_ok() && m.frame.auth == Auth::Ready {
-                    result = tokio::select! {biased; _=stop.changed()=>break, result=sync_catalog(&mut session,&mut m)=>result};
+                    publish(out, m.frame.clone(), false, 0);
+                    result = tokio::select! {biased; _=stop.changed()=>break, result=sync_catalog_bounded(&mut session,&mut m)=>result};
                 }
                 login_proxy_state(&mut m.frame, route);
                 m.project_folders(session.files());
@@ -2012,11 +2082,31 @@ async fn verify_drive(session: &mut Session, frame: &Snapshot) -> Result<(), Nat
         .storage_summary
         .and_then(|s| s.channel_id)
         .ok_or(NativeWriteIssue::Unavailable)?;
-    let access = session.prepare_native_write_access().await?;
-    if channel != access.channel_id() {
-        return Err(NativeWriteIssue::StaleOffer);
+    let started = std::time::Instant::now();
+    match session.verify_and_enable_native_write_access(channel).await {
+        Ok(()) => {
+            re_teledrive::diag::info("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=verify_drive_ok elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            });
+            Ok(())
+        }
+        Err(issue) => {
+            re_teledrive::diag::warn("controller", |b| {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    b,
+                    "event=verify_drive_err issue={issue:?} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            });
+            Err(issue)
+        }
     }
-    session.enable_native_write_access(access).await
 }
 
 fn folder_target_changed(l: Language) -> &'static str {
@@ -2207,7 +2297,12 @@ async fn safe_preview(session: &mut Session, id: &str, name: String) -> Result<P
     })
 }
 
-async fn auth(session: &mut Session, m: &mut Model, q: Value) -> Result<String, String> {
+async fn auth(
+    session: &mut Session,
+    m: &mut Model,
+    out: &Shared,
+    q: Value,
+) -> Result<String, String> {
     let result = session
         .command(q)
         .await
@@ -2217,7 +2312,8 @@ async fn auth(session: &mut Session, m: &mut Model, q: Value) -> Result<String, 
         m.frame.qr = Some(qr);
     }
     if m.frame.ready && m.frame.mode.is_telegram() {
-        sync_catalog(session, m).await?;
+        publish(out, m.frame.clone(), false, 0);
+        sync_catalog_bounded(session, m).await?;
     }
     Ok(ready_text(m))
 }
@@ -3238,6 +3334,7 @@ async fn io_action(
             auth(
                 session,
                 m,
+                out,
                 json!({"action":"login_phone","phone":auth_value(&phone)?}),
             )
             .await
@@ -3261,6 +3358,7 @@ async fn io_action(
             auth(
                 session,
                 m,
+                out,
                 json!({"action":"login_code","code":auth_value(&code)?}),
             )
             .await
@@ -3269,18 +3367,19 @@ async fn io_action(
             auth(
                 session,
                 m,
+                out,
                 json!({"action":"login_password","password":auth_value(&password)?}),
             )
             .await
         }
         Action::LoginQr => {
             permits(m, "login_qr")?;
-            auth(session, m, json!({"action":"login_qr"})).await
+            auth(session, m, out, json!({"action":"login_qr"})).await
         }
         Action::Logout => {
             m.frame.recovery = None;
             permits(m, "logout")?;
-            auth(session, m, json!({"action":"logout"})).await
+            auth(session, m, out, json!({"action":"logout"})).await
         }
         _ => Err("This action is not available".into()),
     }

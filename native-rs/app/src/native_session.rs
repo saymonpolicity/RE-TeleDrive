@@ -416,6 +416,28 @@ impl Session {
         self.app.enable_native_write_access(offer).await
     }
 
+    /// Single-pass read-only verification and activation of write access for
+    /// the exact currently loaded Telegram channel. Never publishes anything.
+    pub async fn verify_and_enable_native_write_access(
+        &mut self,
+        expected_channel_id: i64,
+    ) -> Result<(), NativeWriteIssue> {
+        self.app
+            .verify_and_enable_native_write_access(expected_channel_id)
+            .await
+    }
+
+    /// Single-pass catalog sync that also attempts read-only write verification
+    /// using the already-fetched account, channel, and index messages.
+    pub async fn sync_native_drive(
+        &mut self,
+    ) -> Result<Result<(), NativeWriteIssue>, SessionError> {
+        if self.app.route_recovery_only() {
+            return Err("Telegram connection is unavailable; check the selected route".into());
+        }
+        self.app.sync_native_drive().await
+    }
+
     pub fn native_write_enabled(&self) -> bool {
         self.app.native_write_enabled()
     }
@@ -986,6 +1008,10 @@ mod route_tests {
             s.enable_native_write_access(offer).await,
             Err(NativeWriteIssue::Unavailable)
         );
+        assert_eq!(
+            s.verify_and_enable_native_write_access(channel_id).await,
+            Err(NativeWriteIssue::Unavailable)
+        );
         assert!(!s.native_write_enabled());
         assert!(!local.join("account").exists());
         let expired = NativeWriteAccess {
@@ -1012,6 +1038,11 @@ mod route_tests {
             s.enable_native_write_access(expired).await,
             Err(NativeWriteIssue::Unavailable)
         );
+        assert_eq!(
+            s.verify_and_enable_native_write_access(channel_id).await,
+            Err(NativeWriteIssue::Unavailable)
+        );
+        assert!(s.sync_native_drive().await.is_err());
         assert!(!s.native_write_enabled());
         assert_eq!(
             s.native_login_outcome(),

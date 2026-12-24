@@ -3,7 +3,6 @@ use re_teledrive_catalog::{IndexMessage, TeleFile, decode_chunk, select_snapshot
 use re_teledrive_telegram::{StorageChannel, StorageMessage, Telegram};
 use std::{
     borrow::Cow,
-    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
 };
@@ -110,77 +109,46 @@ fn parse(m: StorageMessage) -> Option<IndexMessage> {
         chunk: decode_chunk(&m.text).ok()?,
     })
 }
-pub async fn catalog(t: &Telegram) -> Result<(StorageChannel, Vec<TeleFile>), E> {
-    // Refuse ambiguous channels instead of automatically choosing a possibly different library.
-    let channels = t.channels().await?;
-    let c = if let Ok(id) = std::env::var("TELEDRIVE_CHANNEL_ID") {
+pub(crate) async fn discover_channel(t: &Telegram) -> Result<StorageChannel, E> {
+    if let Ok(id) = std::env::var("TELEDRIVE_CHANNEL_ID") {
         let id: i64 = id.parse()?;
-        t.find_storage(Some(id))
+        return t
+            .find_storage(Some(id))
             .await?
             .filter(|c| c.id == id)
-            .ok_or("selected storage channel not available")?
-    } else if channels.len() == 1 {
-        channels.into_iter().next().unwrap()
+            .ok_or_else(|| "selected storage channel not available".into());
+    }
+    // Refuse ambiguous channels instead of automatically choosing a possibly different library.
+    let channels = t.channels().await?;
+    if channels.len() == 1 {
+        Ok(channels.into_iter().next().unwrap())
     } else {
-        return Err(
-            "no unique existing storage; select your account's TELEDRIVE_CHANNEL_ID".into(),
-        );
-    };
-    let mut index: HashMap<i64, IndexMessage> = HashMap::new();
-    for m in t.pins(&c, 100).await? {
-        if let Some(r) = parse(m) {
-            index.insert(r.msg_id, r);
-        }
+        Err("no unique existing storage; select your account's TELEDRIVE_CHANNEL_ID".into())
     }
-    let mut before = None;
-    let mut complete = false;
-    for _ in 0..20 {
-        let page = t.history(&c, before, 100).await?;
-        if page.is_empty() {
-            complete = true;
-            break;
-        }
-        let len = page.len();
-        let last = page.last().unwrap().id;
-        if before.is_some_and(|x| last >= x) {
-            return Err("history cursor did not advance".into());
-        }
-        before = Some(last);
-        for m in page {
-            if let Some(r) = parse(m) {
-                index.insert(r.msg_id, r);
-            }
-        }
-        // A pinned COW manifest names its satellites directly, even on a very busy channel.
-        if len < 100 {
-            complete = true;
-            break;
-        }
-    }
-    let ids: std::collections::BTreeSet<_> = index
+}
+pub(crate) fn select_catalog_from_discovered(
+    discovered: &crate::commit::DiscoveredIndex,
+) -> Result<Vec<TeleFile>, E> {
+    let rows = discovered
+        .messages
         .values()
-        .filter(|r| r.chunk.valid_manifest())
-        .flat_map(|r| r.chunk.chunk_msg_ids.iter().flatten().copied())
-        .collect();
-    if ids.len() > 10000 {
-        return Err("catalog exceeds native preview safety limit".into());
-    }
-    for id in ids {
-        if index.contains_key(&id) {
-            continue;
-        };
-        let id = i32::try_from(id)?;
-        if let Some(r) = t.message(&c, id).await?.and_then(parse) {
-            index.insert(r.msg_id, r);
-        }
-    }
-    let rows = index.into_values().collect::<Vec<_>>();
+        .cloned()
+        .filter_map(parse)
+        .collect::<Vec<_>>();
     let snap = select_snapshot(&rows)
         .ok_or("no complete supported index found; remote storage unchanged")?;
-    if !complete && !snap.iter().any(|r| r.chunk.valid_manifest()) {
+    if !(discovered.history_complete || discovered.search_complete)
+        && !snap.iter().any(|r| r.chunk.valid_manifest())
+    {
         return Err("legacy history scan limit reached: refusing uncertain snapshot".into());
     }
-    Ok((c, snap.into_iter().flat_map(|r| r.chunk.files).collect()))
+    Ok(snap.into_iter().flat_map(|r| r.chunk.files).collect())
+}
+pub async fn catalog(t: &Telegram) -> Result<(StorageChannel, Vec<TeleFile>), E> {
+    let c = discover_channel(t).await?;
+    let discovered = crate::commit::discover_index_messages(t, &c).await?;
+    let files = select_catalog_from_discovered(&discovered)?;
+    Ok((c, files))
 }
 pub async fn stream_item<W: AsyncWrite + Unpin>(
     t: &Telegram,

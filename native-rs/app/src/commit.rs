@@ -5,7 +5,7 @@ use super::{
 };
 use re_teledrive_catalog::{
     CommitError, IndexMessage, IndexStore, TeleFile, commit_catalog, current_write_snapshot,
-    decode_chunk_strict, select_snapshot,
+    decode_chunk, decode_chunk_strict, select_snapshot,
 };
 use re_teledrive_telegram::{StorageChannel, StorageMessage, Telegram};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,19 +16,256 @@ pub(crate) struct Backend<'a> {
 fn failure(e: impl std::fmt::Display) -> CommitError {
     CommitError::Transport(e.to_string())
 }
-fn candidate(m: StorageMessage) -> Result<Option<IndexMessage>, CommitError> {
+const INDEX_SEARCH_QUERY: &str = "teledrive_index";
+const MAX_CANDIDATE_MANIFESTS: usize = 3;
+const MAX_SATELLITE_FETCH: usize = 10_000;
+const FAST_SEARCH_PAGES: usize = 10;
+const FALLBACK_HISTORY_PAGES: usize = 20;
+
+pub(crate) fn looks_like_index(m: &StorageMessage) -> bool {
     let text = m.text.trim();
-    if !(text.starts_with("teledrive_index")
-        || (text.starts_with('{') && text.contains("\"teledrive_index\"")))
-    {
+    text.starts_with("teledrive_index")
+        || (text.starts_with('{') && text.contains("\"teledrive_index\""))
+}
+fn candidate(m: StorageMessage) -> Result<Option<IndexMessage>, CommitError> {
+    if !looks_like_index(&m) {
         return Ok(None);
     }
-    let chunk = decode_chunk_strict(text)?;
+    let chunk = decode_chunk_strict(m.text.trim())?;
     Ok(Some(IndexMessage {
         msg_id: i64::from(m.id),
         edited_at: u64::try_from(m.date_unix).unwrap_or(0) * 1000,
         chunk,
     }))
+}
+pub(crate) struct DiscoveredIndex {
+    pub(crate) messages: BTreeMap<i64, StorageMessage>,
+    pub(crate) history_complete: bool,
+    pub(crate) search_complete: bool,
+}
+pub(crate) trait IndexFetch {
+    async fn pins(&self, limit: usize) -> Result<Vec<StorageMessage>, CommitError>;
+    async fn history(
+        &self,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Vec<StorageMessage>, CommitError>;
+    async fn search_index(
+        &self,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Vec<StorageMessage>, CommitError>;
+    async fn messages(&self, ids: &[i32]) -> Result<Vec<StorageMessage>, CommitError>;
+}
+struct TelegramFetch<'a> {
+    tg: &'a Telegram,
+    channel: &'a StorageChannel,
+}
+impl IndexFetch for TelegramFetch<'_> {
+    async fn pins(&self, limit: usize) -> Result<Vec<StorageMessage>, CommitError> {
+        self.tg.pins(self.channel, limit).await.map_err(failure)
+    }
+    async fn history(
+        &self,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Vec<StorageMessage>, CommitError> {
+        self.tg
+            .history(self.channel, before, limit)
+            .await
+            .map_err(failure)
+    }
+    async fn search_index(
+        &self,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Vec<StorageMessage>, CommitError> {
+        self.tg
+            .search_text(self.channel, INDEX_SEARCH_QUERY, before, limit)
+            .await
+            .map_err(failure)
+    }
+    async fn messages(&self, ids: &[i32]) -> Result<Vec<StorageMessage>, CommitError> {
+        self.tg.messages(self.channel, ids).await.map_err(failure)
+    }
+}
+fn insert_index_messages(out: &mut BTreeMap<i64, StorageMessage>, page: Vec<StorageMessage>) {
+    for m in page {
+        if looks_like_index(&m) {
+            out.insert(i64::from(m.id), m);
+        }
+    }
+}
+fn tolerant_rows(messages: &BTreeMap<i64, StorageMessage>) -> Vec<IndexMessage> {
+    messages
+        .values()
+        .filter_map(|m| {
+            let chunk = decode_chunk(m.text.trim()).ok()?;
+            Some(IndexMessage {
+                msg_id: i64::from(m.id),
+                edited_at: u64::try_from(m.date_unix).ok()?.saturating_mul(1000),
+                chunk,
+            })
+        })
+        .collect()
+}
+fn has_manifest_anchor(rows: &[IndexMessage]) -> bool {
+    rows.iter()
+        .any(|r| r.chunk.chunk_index == 0 && r.chunk.chunk_msg_ids.is_some())
+}
+fn missing_candidate_satellites(
+    messages: &BTreeMap<i64, StorageMessage>,
+) -> Result<Vec<i32>, CommitError> {
+    let mut manifests = Vec::new();
+    for (&msg_id, m) in messages {
+        if let Ok(chunk) = decode_chunk(m.text.trim())
+            && chunk.valid_manifest()
+            && let Some(saved_at) = chunk.saved_at.filter(|n| *n > 0)
+            && let Some(ids) = chunk.chunk_msg_ids
+        {
+            manifests.push(((saved_at, msg_id), ids));
+        }
+    }
+    manifests.sort_by(|a, b| b.0.cmp(&a.0));
+    let missing: BTreeSet<i64> = manifests
+        .into_iter()
+        .take(MAX_CANDIDATE_MANIFESTS)
+        .flat_map(|(_, ids)| ids)
+        .filter(|id| !messages.contains_key(id))
+        .collect();
+    if missing.len() > MAX_SATELLITE_FETCH {
+        return Err(CommitError::Invalid(
+            "catalog exceeds native preview safety limit",
+        ));
+    }
+    missing
+        .into_iter()
+        .map(|id| i32::try_from(id).map_err(failure))
+        .collect()
+}
+async fn fetch_satellites<F: IndexFetch>(
+    fetch: &F,
+    messages: &mut BTreeMap<i64, StorageMessage>,
+) -> Result<(), CommitError> {
+    let missing = missing_candidate_satellites(messages)?;
+    if !missing.is_empty() {
+        insert_index_messages(messages, fetch.messages(&missing).await?);
+    }
+    Ok(())
+}
+pub(crate) async fn discover_index_messages_with<F: IndexFetch>(
+    fetch: &F,
+) -> Result<DiscoveredIndex, CommitError> {
+    let mut messages = BTreeMap::new();
+    let pins = fetch.pins(100).await?;
+    insert_index_messages(&mut messages, pins);
+    let recent = fetch.history(None, 100).await?;
+    let mut history_complete = recent.len() < 100;
+    let mut recent_cursor = recent.last().map(|m| m.id);
+    insert_index_messages(&mut messages, recent);
+
+    let mut search_complete = history_complete;
+    let mut search_cursor = None;
+    let mut search_pages = 0usize;
+    if !history_complete {
+        let page = fetch.search_index(None, 100).await?;
+        search_pages += 1;
+        search_complete = page.len() < 100;
+        search_cursor = page.last().map(|m| m.id);
+        insert_index_messages(&mut messages, page);
+    }
+
+    fetch_satellites(fetch, &mut messages).await?;
+
+    let rows = tolerant_rows(&messages);
+    let snap = select_snapshot(&rows);
+    let have_complete_manifest = snap
+        .as_ref()
+        .is_some_and(|s| s.iter().any(|r| r.chunk.valid_manifest()));
+    let need_more_search =
+        !have_complete_manifest && !(snap.is_some() && has_manifest_anchor(&rows));
+    if need_more_search && !search_complete {
+        while !search_complete && search_pages < FAST_SEARCH_PAGES {
+            let Some(prev) = search_cursor else {
+                break;
+            };
+            let page = fetch.search_index(Some(prev), 100).await?;
+            search_pages += 1;
+            if page.is_empty() {
+                search_complete = true;
+                break;
+            }
+            let Some(end) = page.last().map(|m| m.id) else {
+                break;
+            };
+            if end >= prev {
+                return Err(CommitError::Invalid("history cursor did not advance"));
+            }
+            search_cursor = Some(end);
+            let len = page.len();
+            insert_index_messages(&mut messages, page);
+            if len < 100 {
+                search_complete = true;
+                break;
+            }
+        }
+        fetch_satellites(fetch, &mut messages).await?;
+    }
+
+    if messages.is_empty() && !history_complete {
+        for _ in 0..FALLBACK_HISTORY_PAGES {
+            let page = fetch.history(recent_cursor, 100).await?;
+            if page.is_empty() {
+                history_complete = true;
+                break;
+            }
+            let Some(end) = page.last().map(|m| m.id) else {
+                break;
+            };
+            if recent_cursor.is_some_and(|p| end >= p) {
+                return Err(CommitError::Invalid("history cursor did not advance"));
+            }
+            recent_cursor = Some(end);
+            let len = page.len();
+            insert_index_messages(&mut messages, page);
+            if len < 100 {
+                history_complete = true;
+                break;
+            }
+        }
+        if !messages.is_empty() {
+            fetch_satellites(fetch, &mut messages).await?;
+        }
+    }
+
+    Ok(DiscoveredIndex {
+        messages,
+        history_complete,
+        search_complete,
+    })
+}
+pub(crate) async fn discover_index_messages(
+    tg: &Telegram,
+    channel: &StorageChannel,
+) -> Result<DiscoveredIndex, CommitError> {
+    discover_index_messages_with(&TelegramFetch { tg, channel }).await
+}
+pub(crate) fn parse_strict_index_messages(
+    messages: &BTreeMap<i64, StorageMessage>,
+) -> Result<Vec<IndexMessage>, CommitError> {
+    let mut rows = Vec::with_capacity(messages.len());
+    for m in messages.values() {
+        if let Some(r) = candidate(m.clone())? {
+            rows.push(r);
+        }
+    }
+    Ok(rows)
+}
+pub(crate) fn native_snapshot_from_messages(
+    messages: &BTreeMap<i64, StorageMessage>,
+) -> Result<(Vec<IndexMessage>, NativeWriteLevel), NativeWriteIssue> {
+    let rows = parse_strict_index_messages(messages).map_err(classify_catalog_error)?;
+    native_snapshot(&rows)
 }
 const HISTORY_PAGES: usize = 100;
 pub(crate) fn history_has_room(used: usize, planned: usize) -> bool {
@@ -82,16 +319,20 @@ impl Backend<'_> {
             .flat_map(|r| r.chunk.chunk_msg_ids.iter().flatten().copied())
             .filter(|id| !items.contains_key(id))
             .collect();
-        for id in sats {
-            let m = self
+        let sat_ids: Vec<i32> = sats
+            .into_iter()
+            .map(|id| i32::try_from(id).map_err(failure))
+            .collect::<Result<_, _>>()?;
+        if !sat_ids.is_empty() {
+            for m in self
                 .tg
-                .message(self.channel, i32::try_from(id).map_err(failure)?)
+                .messages(self.channel, &sat_ids)
                 .await
-                .map_err(failure)?;
-            if let Some(m) = m
-                && let Some(r) = candidate(m)?
+                .map_err(failure)?
             {
-                items.insert(id, r);
+                if let Some(r) = candidate(m)? {
+                    items.insert(r.msg_id, r);
+                }
             }
         }
         Ok(items.into_values().collect())
@@ -99,7 +340,8 @@ impl Backend<'_> {
 }
 impl IndexStore for Backend<'_> {
     async fn read_index(&mut self) -> Result<Vec<IndexMessage>, CommitError> {
-        self.history(|_| {}).await
+        let discovered = discover_index_messages(self.tg, self.channel).await?;
+        parse_strict_index_messages(&discovered.messages)
     }
     async fn post_index(&mut self, text: String) -> Result<i64, CommitError> {
         self.tg
@@ -506,5 +748,263 @@ mod tests {
         let text = re_teledrive_catalog::encode_chunk(&IndexChunk::new(0, 1, vec![file])).unwrap();
         assert!(re_teledrive_catalog::decode_chunk(&text).is_ok());
         assert!(decode_chunk_strict(&text).is_err());
+    }
+
+    fn msg(id: i32, text: String) -> StorageMessage {
+        StorageMessage {
+            id,
+            date_unix: 1_700_000_000 + i64::from(id),
+            text,
+            file: None,
+        }
+    }
+
+    fn file_msg(id: i32) -> StorageMessage {
+        msg(id, format!("teledrive_file:file_{id}"))
+    }
+
+    fn manifest_msg(id: i32, saved_at: u64, sat_ids: Vec<i64>, files: Vec<TeleFile>) -> StorageMessage {
+        let mut chunk = IndexChunk::new(0, sat_ids.len() + 1, files);
+        chunk.saved_at = Some(saved_at);
+        chunk.chunk_msg_ids = Some(sat_ids);
+        msg(id, re_teledrive_catalog::encode_chunk(&chunk).unwrap())
+    }
+
+    fn sat_msg(
+        id: i32,
+        chunk_index: usize,
+        total_chunks: usize,
+        saved_at: u64,
+        files: Vec<TeleFile>,
+    ) -> StorageMessage {
+        let mut chunk = IndexChunk::new(chunk_index, total_chunks, files);
+        chunk.saved_at = Some(saved_at);
+        msg(id, re_teledrive_catalog::encode_chunk(&chunk).unwrap())
+    }
+
+    fn legacy_msg(
+        id: i32,
+        chunk_index: usize,
+        total_chunks: usize,
+        files: Vec<TeleFile>,
+    ) -> StorageMessage {
+        let mut chunk = IndexChunk::new(chunk_index, total_chunks, files);
+        chunk.version = 1;
+        msg(id, re_teledrive_catalog::encode_chunk(&chunk).unwrap())
+    }
+
+    fn sample_folder(name: &str) -> TeleFile {
+        re_teledrive_catalog::folder_record("/", name, "-1001234567890", 10)
+    }
+
+    struct MockFetch {
+        pinned: Vec<StorageMessage>,
+        all_history: Vec<StorageMessage>, // descending by id
+        search_results: Vec<StorageMessage>, // descending by id
+        by_id: BTreeMap<i32, StorageMessage>,
+        pins_calls: std::cell::Cell<usize>,
+        history_calls: std::cell::Cell<usize>,
+        search_calls: std::cell::Cell<usize>,
+        messages_calls: std::cell::Cell<usize>,
+        requested_batches: std::cell::RefCell<Vec<Vec<i32>>>,
+    }
+    impl MockFetch {
+        fn new(
+            pinned: Vec<StorageMessage>,
+            all_history: Vec<StorageMessage>,
+            search_results: Vec<StorageMessage>,
+            by_id: Vec<StorageMessage>,
+        ) -> Self {
+            let by_id = by_id.into_iter().map(|m| (m.id, m)).collect();
+            Self {
+                pinned,
+                all_history,
+                search_results,
+                by_id,
+                pins_calls: std::cell::Cell::new(0),
+                history_calls: std::cell::Cell::new(0),
+                search_calls: std::cell::Cell::new(0),
+                messages_calls: std::cell::Cell::new(0),
+                requested_batches: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+    impl IndexFetch for MockFetch {
+        async fn pins(&self, limit: usize) -> Result<Vec<StorageMessage>, CommitError> {
+            self.pins_calls.set(self.pins_calls.get() + 1);
+            Ok(self.pinned.iter().take(limit).cloned().collect())
+        }
+        async fn history(
+            &self,
+            before: Option<i32>,
+            limit: usize,
+        ) -> Result<Vec<StorageMessage>, CommitError> {
+            self.history_calls.set(self.history_calls.get() + 1);
+            Ok(self
+                .all_history
+                .iter()
+                .filter(|m| before.is_none_or(|b| m.id < b))
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        async fn search_index(
+            &self,
+            before: Option<i32>,
+            limit: usize,
+        ) -> Result<Vec<StorageMessage>, CommitError> {
+            self.search_calls.set(self.search_calls.get() + 1);
+            Ok(self
+                .search_results
+                .iter()
+                .filter(|m| before.is_none_or(|b| m.id < b))
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        async fn messages(&self, ids: &[i32]) -> Result<Vec<StorageMessage>, CommitError> {
+            self.messages_calls.set(self.messages_calls.get() + 1);
+            self.requested_batches.borrow_mut().push(ids.to_vec());
+            Ok(ids
+                .iter()
+                .filter_map(|id| self.by_id.get(id).cloned())
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_index_discovery_skips_full_history_on_large_channel() {
+        let mut all_history = Vec::with_capacity(5000);
+        for id in (1..=5000).rev() {
+            all_history.push(file_msg(id));
+        }
+        let sat1 = sat_msg(4900, 1, 3, 2000, vec![sample_folder("Sat1")]);
+        let sat2 = sat_msg(4901, 2, 3, 2000, vec![sample_folder("Sat2")]);
+        let latest = manifest_msg(4902, 2000, vec![4900, 4901], vec![sample_folder("Root")]);
+        let mut search_results = vec![latest.clone()];
+        let mut by_id = vec![sat1.clone(), sat2.clone()];
+        for i in 1..=25i32 {
+            let saved_at = 1000 + i as u64;
+            let s_id = 100 + i * 2;
+            let m_id = s_id + 1;
+            let s = sat_msg(s_id, 1, 2, saved_at, vec![sample_folder(&format!("OldS{i}"))]);
+            let m = manifest_msg(
+                m_id,
+                saved_at,
+                vec![i64::from(s_id)],
+                vec![sample_folder(&format!("OldM{i}"))],
+            );
+            search_results.push(m);
+            by_id.push(s);
+        }
+        let mock = MockFetch::new(vec![latest.clone()], all_history, search_results, by_id);
+        let discovered = discover_index_messages_with(&mock).await.unwrap();
+        assert_eq!(mock.pins_calls.get(), 1);
+        assert_eq!(mock.history_calls.get(), 1);
+        assert_eq!(mock.search_calls.get(), 1);
+        assert!(mock.messages_calls.get() <= 1);
+        let requested = mock.requested_batches.borrow();
+        assert_eq!(requested.len(), 1);
+        // Only the top 3 manifests' missing satellites are fetched (latest + 2 newest old).
+        assert_eq!(requested[0].len(), 4);
+
+        let (snap, level) = native_snapshot_from_messages(&discovered.messages).unwrap();
+        assert_eq!(level, NativeWriteLevel::Full);
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0].msg_id, 4902);
+        assert_eq!(snap[1].msg_id, 4900);
+        assert_eq!(snap[2].msg_id, 4901);
+    }
+
+    #[tokio::test]
+    async fn fast_index_discovery_sees_recent_commit_despite_search_lag() {
+        let old_sat = sat_msg(50, 1, 2, 1000, vec![sample_folder("OldSat")]);
+        let old_manifest = manifest_msg(51, 1000, vec![50], vec![sample_folder("OldRoot")]);
+        let new_sat = sat_msg(250, 1, 2, 2000, vec![sample_folder("NewSat")]);
+        let new_manifest = manifest_msg(251, 2000, vec![250], vec![sample_folder("NewRoot")]);
+        let mut all_history = Vec::new();
+        for id in (100..=260).rev() {
+            if id == 251 {
+                all_history.push(new_manifest.clone());
+            } else if id == 250 {
+                all_history.push(new_sat.clone());
+            } else {
+                all_history.push(file_msg(id));
+            }
+        }
+        let mock = MockFetch::new(
+            vec![old_manifest.clone()],
+            all_history,
+            vec![old_manifest],
+            vec![old_sat],
+        );
+        let discovered = discover_index_messages_with(&mock).await.unwrap();
+        let (snap, level) = native_snapshot_from_messages(&discovered.messages).unwrap();
+        assert_eq!(level, NativeWriteLevel::Full);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].msg_id, 251);
+        assert_eq!(snap[1].msg_id, 250);
+    }
+
+    #[tokio::test]
+    async fn fast_index_discovery_blocks_write_on_unpinned_incomplete_newer_manifest_while_allowing_readonly()
+     {
+        let old_sat = sat_msg(50, 1, 2, 1000, vec![sample_folder("OldSat")]);
+        let old_manifest = manifest_msg(51, 1000, vec![50], vec![sample_folder("OldRoot")]);
+        // Newer unpinned manifest points to missing satellite 999.
+        let newer_incomplete = manifest_msg(200, 2000, vec![999], vec![sample_folder("NewRoot")]);
+        let all_history: Vec<_> = (100..=250).rev().map(file_msg).collect();
+        let mock = MockFetch::new(
+            vec![old_manifest.clone()],
+            all_history,
+            vec![newer_incomplete, old_manifest],
+            vec![old_sat],
+        );
+        let discovered = discover_index_messages_with(&mock).await.unwrap();
+        assert!(matches!(
+            native_snapshot_from_messages(&discovered.messages),
+            Err(NativeWriteIssue::CatalogIncomplete)
+        ));
+        let files = crate::remote::select_catalog_from_discovered(&discovered).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.name() == "OldRoot"));
+        assert!(files.iter().any(|f| f.name() == "OldSat"));
+    }
+
+    #[tokio::test]
+    async fn fast_index_discovery_skips_search_on_small_channel() {
+        let sat = sat_msg(2, 1, 2, 1500, vec![sample_folder("Sat")]);
+        let manifest = manifest_msg(3, 1500, vec![2], vec![sample_folder("Root")]);
+        let all_history = vec![manifest, sat, file_msg(1)];
+        let mock = MockFetch::new(vec![], all_history, vec![], vec![]);
+        let discovered = discover_index_messages_with(&mock).await.unwrap();
+        assert_eq!(mock.search_calls.get(), 0);
+        assert_eq!(mock.history_calls.get(), 1);
+        assert!(discovered.history_complete);
+        let (snap, _) = native_snapshot_from_messages(&discovered.messages).unwrap();
+        assert_eq!(snap[0].msg_id, 3);
+    }
+
+    #[tokio::test]
+    async fn fast_index_discovery_falls_back_to_history_when_search_misses_legacy_index() {
+        let legacy = legacy_msg(80, 0, 1, vec![sample_folder("LegacyRoot")]);
+        let all_history: Vec<_> = (1..=200)
+            .rev()
+            .map(|id| {
+                if id == 80 {
+                    legacy.clone()
+                } else {
+                    file_msg(id)
+                }
+            })
+            .collect();
+        let mock = MockFetch::new(vec![], all_history, vec![], vec![]);
+        let discovered = discover_index_messages_with(&mock).await.unwrap();
+        assert_eq!(mock.search_calls.get(), 1);
+        assert_eq!(mock.history_calls.get(), 3);
+        assert!(discovered.history_complete);
+        let files = crate::remote::select_catalog_from_discovered(&discovered).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name(), "LegacyRoot");
     }
 }

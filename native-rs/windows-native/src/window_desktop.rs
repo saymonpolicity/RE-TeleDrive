@@ -104,7 +104,9 @@ pub(super) fn choose_startup_visibility(
     if intent == StartupIntent::Manual || !tray_ready {
         return Some(InitialVisibility::Window);
     }
-    if auth == Auth::Starting && elapsed < Duration::from_millis(900) {
+    if (auth == Auth::Starting || (auth == Auth::Ready && !profile_ready))
+        && elapsed < Duration::from_millis(900)
+    {
         return None;
     }
     // A tray icon must not hide a missing account, unavailable profile or

@@ -3,7 +3,10 @@ use grammers_client::{
     PeerMap, grammers_tl_types as tl,
     types::{Message, Peer},
 };
-use grammers_session::defs::{PeerId, PeerRef};
+use grammers_session::{
+    Session as _,
+    defs::{ChannelKind, PeerAuth, PeerId, PeerInfo, PeerRef},
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -239,8 +242,93 @@ fn definitely_rejected(err: &grammers_client::InvocationError) -> bool {
     matches!(err,grammers_client::InvocationError::Rpc(e) if matches!(e.code,400|401|403|420))
 }
 
+fn channel_peer_id(bot_api_id: i64) -> Option<PeerId> {
+    let bare = (-1_000_000_000_000i64).checked_sub(bot_api_id)?;
+    // grammers-session 0.8.0 has inverted bounds in PeerId::kind() above 997_852_516_352.
+    (1..=997_852_516_352)
+        .contains(&bare)
+        .then(|| PeerId::channel(bare))
+}
+
 impl Telegram {
-    async fn scan_channels(&self, known: Option<i64>, custom: bool) -> Result<Vec<StorageChannel>> {
+    fn cache_channel_peer(&self, peer: &Peer) {
+        if let Peer::Channel(c) = peer
+            && !c.raw.min
+            && let Some(access_hash) = c.raw.access_hash
+        {
+            let kind = if c.raw.broadcast {
+                Some(ChannelKind::Broadcast)
+            } else if c.raw.megagroup {
+                Some(ChannelKind::Megagroup)
+            } else if c.raw.gigagroup {
+                Some(ChannelKind::Gigagroup)
+            } else {
+                None
+            };
+            self.session.cache_peer(&PeerInfo::Channel {
+                id: c.raw.id,
+                auth: Some(PeerAuth::from_hash(access_hash)),
+                kind,
+            });
+        }
+    }
+
+    async fn fetch_cached_channel(&self, id: i64) -> Result<Option<StorageChannel>> {
+        let Some(peer_id) = channel_peer_id(id) else {
+            return Ok(None);
+        };
+        let Some(PeerInfo::Channel {
+            id: bare_id,
+            auth: Some(auth),
+            ..
+        }) = self.session.peer(peer_id)
+        else {
+            return Ok(None);
+        };
+        let request = tl::functions::channels::GetChannels {
+            id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                channel_id: bare_id,
+                access_hash: auth.hash(),
+            })],
+        };
+        let chats = match self.client.invoke(&request).await {
+            Ok(tl::enums::messages::Chats::Chats(v)) => v.chats,
+            Ok(tl::enums::messages::Chats::Slice(v)) => v.chats,
+            Err(grammers_client::InvocationError::Rpc(ref rpc))
+                if (rpc.code == 400
+                    && matches!(
+                        rpc.name.as_str(),
+                        "CHANNEL_INVALID" | "CHANNEL_PRIVATE" | "ACCESS_HASH_INVALID"
+                    ))
+                    || (rpc.code == 403 && rpc.name == "CHANNEL_PRIVATE") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                self.record_wait(&e);
+                return Err(e.into());
+            }
+        };
+        let peers = PeerMap::new(Vec::new(), chats);
+        let Some(peer) = peers.get(peer_id) else {
+            return Ok(None);
+        };
+        if matches!(peer, Peer::Channel(c) if c.raw.min) {
+            return Ok(None);
+        }
+        self.cache_channel_peer(peer);
+        match candidate(peer, None, true) {
+            Some(ch) if ch.id == id => Ok(Some(ch)),
+            _ => Err(Error::Invalid("no writable joined channel with this id")),
+        }
+    }
+
+    async fn scan_channels(
+        &self,
+        known: Option<i64>,
+        custom: bool,
+        stop_on_id: Option<i64>,
+    ) -> Result<Vec<StorageChannel>> {
         let mut found = HashMap::new();
         for folder_id in [0, 1] {
             let mut request = tl::functions::messages::GetDialogs {
@@ -255,7 +343,10 @@ impl Telegram {
             let mut cursors = HashSet::new();
             loop {
                 let (complete, dialogs, messages, peers) =
-                    match self.client.invoke(&request).await? {
+                    match self.client.invoke(&request).await.map_err(|e| {
+                        self.record_wait(&e);
+                        e
+                    })? {
                         tl::enums::messages::Dialogs::Dialogs(v) => {
                             (true, v.dialogs, v.messages, PeerMap::new(v.users, v.chats))
                         }
@@ -277,6 +368,10 @@ impl Telegram {
                         .get(id)
                         .ok_or(Error::Invalid("missing dialog identity"))?;
                     if let Some(channel) = candidate(peer, known, custom) {
+                        self.cache_channel_peer(peer);
+                        if stop_on_id == Some(channel.id) {
+                            return Ok(vec![channel]);
+                        }
                         found.insert(channel.id, channel);
                     }
                     if !d.pinned {
@@ -312,21 +407,25 @@ impl Telegram {
         Ok(channels)
     }
     pub async fn channels(&self) -> Result<Vec<StorageChannel>> {
-        self.scan_channels(None, false).await
+        self.scan_channels(None, false, None).await
     }
     /// Explicit picker only. Show the chosen chat's title and audience before binding it.
     pub async fn eligible_channels(&self) -> Result<Vec<StorageChannel>> {
-        self.scan_channels(None, true).await
+        self.scan_channels(None, true, None).await
     }
     /// Resolve an explicitly selected existing channel. This never joins, creates or posts.
     pub async fn select_channel(&self, input: &str) -> Result<StorageChannel> {
         match parse_channel_target(input)? {
-            ChannelTarget::Id(id) => self
-                .eligible_channels()
-                .await?
-                .into_iter()
-                .find(|c| c.id == id)
-                .ok_or(Error::Invalid("no writable joined channel with this id")),
+            ChannelTarget::Id(id) => {
+                if let Some(ch) = self.fetch_cached_channel(id).await? {
+                    return Ok(ch);
+                }
+                self.scan_channels(None, true, Some(id))
+                    .await?
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .ok_or(Error::Invalid("no writable joined channel with this id"))
+            }
             ChannelTarget::Username(name) => {
                 let peer = self
                     .client
@@ -338,7 +437,17 @@ impl Telegram {
         }
     }
     pub async fn find_storage(&self, known: Option<i64>) -> Result<Option<StorageChannel>> {
-        let mut all = self.scan_channels(known, false).await?;
+        let mut all = if let Some(id) = known {
+            match self.fetch_cached_channel(id).await {
+                Ok(Some(ch)) if !ch.is_public() && !(ch.is_group() && !ch.is_creator()) => {
+                    return Ok(Some(ch));
+                }
+                Ok(_) | Err(Error::Invalid(_)) => self.scan_channels(known, false, known).await?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.scan_channels(None, false, None).await?
+        };
         if let Some(i) = all.iter().position(|c| Some(c.id) == known) {
             return Ok(Some(all.remove(i)));
         }
@@ -475,14 +584,15 @@ impl Telegram {
         };
         let mut matches = peers
             .iter_peers()
-            .filter_map(|p| candidate(p, None, false))
-            .filter(|c| c.title == DRIVE_TITLE && c.is_creator() && c.is_private_broadcast());
-        let new = matches
+            .filter_map(|p| candidate(p, None, false).map(|c| (p, c)))
+            .filter(|(_, c)| c.title == DRIVE_TITLE && c.is_creator() && c.is_private_broadcast());
+        let (peer, new) = matches
             .next()
             .filter(|_| matches.next().is_none())
             .ok_or(Error::Invalid(
                 "creation result needs checking in Telegram; do not retry",
             ))?;
+        self.cache_channel_peer(peer);
         Ok(DriveCreateOutcome::Created(new))
     }
     pub async fn publish_text(&self, c: &StorageChannel, text: &str) -> Result<i32> {
@@ -516,8 +626,61 @@ impl Telegram {
             .filter(tl::enums::MessagesFilter::InputMessagesFilterPinned)
             .limit(limit.min(100));
         let mut out = Vec::new();
-        while let Some(m) = it.next().await? {
+        while let Some(m) = it.next().await.map_err(|e| {
+            self.record_wait(&e);
+            e
+        })? {
             out.push(StorageMessage::wrap(m))
+        }
+        Ok(out)
+    }
+    pub async fn search_text(
+        &self,
+        c: &StorageChannel,
+        query: &str,
+        before: Option<i32>,
+        limit: usize,
+    ) -> Result<Vec<StorageMessage>> {
+        if limit > 100 {
+            return Err(Error::Invalid("search pages have at most 100 entries"));
+        }
+        let mut it = self
+            .client
+            .search_messages(c.peer)
+            .query(query)
+            .offset_id(before.unwrap_or_default())
+            .limit(limit);
+        let mut out = Vec::new();
+        while let Some(m) = it.next().await.map_err(|e| {
+            self.record_wait(&e);
+            e
+        })? {
+            out.push(StorageMessage::wrap(m))
+        }
+        Ok(out)
+    }
+    pub async fn messages(
+        &self,
+        c: &StorageChannel,
+        ids: &[i32],
+    ) -> Result<Vec<StorageMessage>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.iter().any(|&id| id <= 0) {
+            return Err(Error::Invalid("invalid message id"));
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(100) {
+            let messages = self
+                .client
+                .get_messages_by_id(c.peer, chunk)
+                .await
+                .map_err(|e| {
+                    self.record_wait(&e);
+                    e
+                })?;
+            out.extend(messages.into_iter().flatten().map(StorageMessage::wrap));
         }
         Ok(out)
     }
@@ -625,5 +788,26 @@ mod creation_tests {
         assert!(!definitely_rejected(&E::Io(
             std::io::ErrorKind::TimedOut.into()
         )));
+    }
+    #[test]
+    fn channel_peer_id_round_trips_only_safe_channel_range() {
+        for bare in [1i64, 1_234_567_890, 997_852_516_352] {
+            let bot_id = -1_000_000_000_000i64 - bare;
+            let peer_id = channel_peer_id(bot_id).expect("valid channel id");
+            assert_eq!(peer_id.bot_api_dialog_id(), bot_id);
+            assert_eq!(peer_id.bare_id(), bare);
+        }
+        for invalid in [
+            -12_345,
+            0,
+            1,
+            1_234_567,
+            i64::MIN,
+            -1_000_000_000_000,
+            -1_000_000_000_000 - 997_852_516_353,
+            -1_000_000_000_000 - 1_002_147_483_649,
+        ] {
+            assert!(channel_peer_id(invalid).is_none(), "expected None for {invalid}");
+        }
     }
 }

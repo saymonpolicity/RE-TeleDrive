@@ -83,7 +83,7 @@ struct NativeWriteBinding {
     level: NativeWriteLevel,
 }
 const NATIVE_WRITE_OFFER_TTL: Duration = Duration::from_secs(120);
-const NATIVE_WRITE_VERIFY_LIMIT: Duration = Duration::from_secs(25);
+const NATIVE_WRITE_VERIFY_LIMIT: Duration = Duration::from_secs(60);
 const NATIVE_UPLOAD_VERIFY_LIMIT: Duration = Duration::from_secs(120);
 const UPLOAD_PACING: Duration = Duration::from_millis(350);
 const COOLDOWN_MARGIN: Duration = Duration::from_millis(300);
@@ -456,6 +456,21 @@ impl App {
         })
     }
 
+    fn save_native_storage_hint(&mut self, account_id: i64, channel_id: i64) {
+        if !self.native_login_configured {
+            return;
+        }
+        let hint = json!({"account": account_id, "channel": channel_id});
+        if self.prefs.get("nativeStorageHint") == Some(&hint) {
+            return;
+        }
+        let mut next = self.prefs.clone();
+        next["nativeStorageHint"] = hint;
+        if storage::file_json(&self.profile, "settings.json", &next).is_ok() {
+            self.prefs = next;
+        }
+    }
+
     pub(crate) async fn enable_native_write_access(
         &mut self,
         offer: NativeWriteAccess,
@@ -481,7 +496,132 @@ impl App {
         self.channel = Some(channel);
         self.native_write_binding = Some(binding);
         self.writable = true;
+        self.save_native_storage_hint(binding.account_id, binding.channel_id);
         Ok(())
+    }
+
+    pub(crate) async fn verify_and_enable_native_write_access(
+        &mut self,
+        expected_channel_id: i64,
+    ) -> Result<(), NativeWriteIssue> {
+        let (t, current) = self.native_readonly_channel()?;
+        if current != expected_channel_id {
+            return Err(NativeWriteIssue::StaleOffer);
+        }
+        let (account_id, channel, snapshot, level) =
+            tokio::time::timeout(NATIVE_WRITE_VERIFY_LIMIT, async {
+                let account = t
+                    .account_identity()
+                    .await
+                    .map_err(|_| NativeWriteIssue::VerificationUnavailable)?;
+                let (channel, snapshot, level) =
+                    crate::commit::load_native_owned(t, expected_channel_id).await?;
+                Ok::<_, NativeWriteIssue>((account.id, channel, snapshot, level))
+            })
+            .await
+            .map_err(|_| NativeWriteIssue::VerificationUnavailable)??;
+        let binding = NativeWriteBinding {
+            account_id,
+            channel_id: expected_channel_id,
+            level,
+        };
+        self.files = snapshot
+            .iter()
+            .flat_map(|r| r.chunk.files.iter().cloned())
+            .collect();
+        self.snapshot = snapshot;
+        self.channel = Some(channel);
+        self.native_write_binding = Some(binding);
+        self.writable = true;
+        self.save_native_storage_hint(account_id, expected_channel_id);
+        Ok(())
+    }
+
+    pub(crate) async fn sync_native_drive(&mut self) -> Result<Result<(), NativeWriteIssue>, E> {
+        self.check_ready()?;
+        let Some(t) = self.telegram.clone() else {
+            return Ok(Ok(()));
+        };
+        if !self.native_login_configured || self.writable {
+            self.reload(true).await?;
+            return Ok(Ok(()));
+        }
+        let saved = self.prefs["nativeStorage"].clone();
+        let hint = self.prefs["nativeStorageHint"].clone();
+        let account_id = match t.account_identity().await {
+            Ok(account) => Ok(account.id),
+            Err(err) if !saved.is_null() => return Err(err.into()),
+            Err(_) => Err(NativeWriteIssue::VerificationUnavailable),
+        };
+        let channel = if !saved.is_null() {
+            if let Ok(id_account) = account_id
+                && saved["account"].as_i64() == Some(id_account)
+            {
+                let id = saved["channel"]
+                    .as_i64()
+                    .ok_or("invalid storage preference")?;
+                crate::commit::owned_native_channel(&t, id).await?
+            } else {
+                remote::discover_channel(&t).await?
+            }
+        } else if let Ok(id_account) = account_id
+            && hint["account"].as_i64() == Some(id_account)
+            && let Some(hint_id) = hint["channel"].as_i64()
+        {
+            match crate::commit::owned_native_channel(&t, hint_id).await {
+                Ok(ch) => ch,
+                Err(NativeWriteIssue::OwnershipRequired) => remote::discover_channel(&t).await?,
+                Err(issue) => return Err(issue.into()),
+            }
+        } else {
+            remote::discover_channel(&t).await?
+        };
+        let discovered = crate::commit::discover_index_messages(&t, &channel).await?;
+        let write_issue = match account_id {
+            Ok(id_account) => {
+                if channel.is_creator()
+                    && channel.is_private_broadcast()
+                    && native_broadcast_dialog_id(channel.id).is_some()
+                {
+                    match crate::commit::native_snapshot_from_messages(&discovered.messages) {
+                        Ok((snapshot, level)) => {
+                            let channel_id = channel.id;
+                            self.files = snapshot
+                                .iter()
+                                .flat_map(|r| r.chunk.files.iter().cloned())
+                                .collect();
+                            self.snapshot = snapshot;
+                            self.channel = Some(channel);
+                            self.native_write_binding = Some(NativeWriteBinding {
+                                account_id: id_account,
+                                channel_id,
+                                level,
+                            });
+                            self.writable = true;
+                            self.loaded = true;
+                            self.save_native_storage_hint(id_account, channel_id);
+                            return Ok(Ok(()));
+                        }
+                        Err(issue) => issue,
+                    }
+                } else {
+                    NativeWriteIssue::OwnershipRequired
+                }
+            }
+            Err(issue) => issue,
+        };
+        let files = remote::select_catalog_from_discovered(&discovered)?;
+        if self
+            .channel
+            .as_ref()
+            .is_some_and(|prev| prev.id != channel.id)
+        {
+            self.revoke_native_write_access();
+        }
+        self.channel = Some(channel);
+        self.files = files;
+        self.loaded = true;
+        Ok(Err(write_issue))
     }
 
     async fn verify_native_bound_catalog(
@@ -698,6 +838,19 @@ impl App {
                     self.channel = None;
                     self.tickets.clear();
                     self.media.clear();
+                    if self
+                        .prefs
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("nativeStorageHint"))
+                    {
+                        let mut next = self.prefs.clone();
+                        if let Some(o) = next.as_object_mut() {
+                            o.remove("nativeStorageHint");
+                        }
+                        if storage::file_json(&self.profile, "settings.json", &next).is_ok() {
+                            self.prefs = next;
+                        }
+                    }
                     self.auth = "phone";
                     if self.native_login_configured && self.login_hash().is_err() {
                         if let Some(telegram) = self.telegram.take() {
@@ -987,6 +1140,7 @@ impl App {
                 self.channel = Some(c);
             } else {
                 let saved = &self.prefs["nativeStorage"];
+                let hint = &self.prefs["nativeStorageHint"];
                 let (c, files) = if self.native_login_configured
                     && !saved.is_null()
                     && saved["account"].as_i64() == Some(t.account_identity().await?.id)
@@ -999,6 +1153,22 @@ impl App {
                         channel,
                         rows.into_iter().flat_map(|r| r.chunk.files).collect(),
                     )
+                } else if self.native_login_configured
+                    && saved.is_null()
+                    && !hint.is_null()
+                    && hint["account"].as_i64() == Some(t.account_identity().await?.id)
+                    && let Some(hint_id) = hint["channel"].as_i64()
+                {
+                    match crate::commit::owned_native_channel(t, hint_id).await {
+                        Ok(channel) => {
+                            let discovered =
+                                crate::commit::discover_index_messages(t, &channel).await?;
+                            let files = remote::select_catalog_from_discovered(&discovered)?;
+                            (channel, files)
+                        }
+                        Err(NativeWriteIssue::OwnershipRequired) => remote::catalog(t).await?,
+                        Err(issue) => return Err(issue.into()),
+                    }
                 } else {
                     remote::catalog(t).await?
                 };
